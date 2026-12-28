@@ -1,0 +1,11 @@
+Package {
+    name: "gemini_client"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs]
+    deps: [
+        Dep { name: "gemini_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,48 @@
+namespace gemini_core
+
+test "base64 roundtrip and error status taxonomy" {
+    let orig = std.bytes.of_str("Gemini Blood SDK")
+    let enc = encode_base64(orig)
+    let dec = decode_base64(enc)?
+    assert dec.len() == orig.len()
+
+    let e429 = GeminiError.from_status(429u16, "https://example.com", "rate limit")
+    assert e429.kind == .Throttled
+    assert e429.is_transient()
+
+    let e401 = GeminiError.from_status(401u16, "https://example.com", "bad key")
+    assert e401.kind == .Unauthenticated
+    assert !e401.is_transient()
+}
+
+test "wav encode extract and 24k to 48k vhq upsampling" {
+    // 128 samples of constant +16384 (~0.5 full scale) at 24 kHz mono 16-bit
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        raw.push_u16_le(16384u16)
+        i = i + 1u64
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    // 1. Direct 24 kHz WAV roundtrip
+    let wav24 = prepare_tts_wav(raw_vec, 24_000u32)?
+    assert wav24.len() == 44u64 + 256u64
+    let ex24 = extract_pcm_and_rate(wav24)?
+    assert ex24.sample_rate == 24_000u32
+    assert ex24.channels == 1u16
+    assert ex24.sample_width == 2u16
+    assert ex24.pcm.len() == 256u64
+
+    // 2. 24 kHz WAV -> 48 kHz VHQ upsampled WAV (exact 2x samples, -2 dB trim in steady state)
+    let wav48 = prepare_tts_wav(wav24, 48_000u32)?
+    assert wav48.len() == 44u64 + 512u64
+    let ex48 = extract_pcm_and_rate(wav48)?
+    assert ex48.sample_rate == 48_000u32
+    assert ex48.pcm.len() == 512u64
+    // Steady-state sample at center (index 128) should be ~ 16384 * 0.794328 = 13014 (+/- 2)
+    let mid_lo = ex48.pcm[256u64].to_u16()
+    let mid_hi = ex48.pcm[257u64].to_u16()
+    let mid = mid_lo | (mid_hi << 8u16)
+    assert mid >= 13010u16 && mid <= 13018u16
+}

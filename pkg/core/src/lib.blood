@@ -1,0 +1,138 @@
+/// Pure core types, error taxonomy, JSON helpers, and numeric formatting for Google Gemini APIs.
+namespace gemini_core
+
+pub const BASE_URL_V1BETA: str = "https://generativelanguage.googleapis.com/v1beta"
+pub const BASE_URL_V1ALPHA: str = "https://generativelanguage.googleapis.com/v1alpha"
+pub const UPLOAD_BASE_URL_V1BETA: str = "https://generativelanguage.googleapis.com/upload/v1beta"
+pub const GEMINI_API_KEY_ENV: str = "GEMINI_API_KEY"
+pub const GOOGLE_API_KEY_ENV: str = "GOOGLE_API_KEY"
+
+@derive(Copy, Eq)
+pub enum ApiVersion {
+    V1Beta
+    V1Alpha
+}
+
+pub fn ApiVersion.base_url(v: ApiVersion) -> str {
+    match v {
+        .V1Beta => BASE_URL_V1BETA,
+        .V1Alpha => BASE_URL_V1ALPHA,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GeminiErrorKind {
+    InvalidInput
+    Unauthenticated
+    Forbidden
+    NotFound
+    Throttled
+    Unavailable
+    TimedOut
+    InvalidRequest
+    Server
+    Transport
+    Protocol
+    Io
+}
+
+pub struct GeminiError {
+    pub kind: GeminiErrorKind
+    pub status: u16 = 0u16
+    pub message: str
+}
+
+impl std.Show for GeminiError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub fn GeminiError.from_status(status: u16, url: str, body: str) -> GeminiError {
+    let kind = if status == 401u16 {
+        GeminiErrorKind.Unauthenticated
+    } else if status == 403u16 {
+        GeminiErrorKind.Forbidden
+    } else if status == 404u16 {
+        GeminiErrorKind.NotFound
+    } else if status == 408u16 || status == 504u16 {
+        GeminiErrorKind.TimedOut
+    } else if status == 429u16 {
+        GeminiErrorKind.Throttled
+    } else if status == 503u16 || status == 529u16 {
+        GeminiErrorKind.Unavailable
+    } else if status >= 400u16 && status < 500u16 {
+        GeminiErrorKind.InvalidRequest
+    } else {
+        GeminiErrorKind.Server
+    }
+    GeminiError {
+        kind: kind,
+        status: status,
+        message: "HTTP ${status} from ${url}: ${body}",
+    }
+}
+
+pub fn GeminiError.is_transient(e: GeminiError) -> bool {
+    e.kind == .Throttled || e.kind == .Unavailable || e.kind == .TimedOut || e.kind == .Server || e.kind == .Transport
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_json_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn dump_json_pretty(compact_json: str) -> str {
+    std.json.format_pretty(compact_json) catch { std.json.Bad { .. } => compact_json.clone() }
+}
+
+pub fn format_commas_u64(n: u64) -> str {
+    let digits = std.text.show(n)
+    let len = digits.len()
+    if len <= 3u64 { return digits }
+    let out = ""
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(digits[i..(i + 1u64)])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_fixed(value: f64, decimals: u64) -> str {
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let scale: u64 = 1u64
+    let d: u64 = 0u64
+    while d < decimals {
+        scale = scale * 10u64
+        d = d + 1u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_s = std.text.show(frac)
+    let pad = ""
+    let p = frac_s.len()
+    while p < decimals {
+        pad.push("0")
+        p = p + 1u64
+    }
+    let prefix = if neg && scaled > 0u64 { "-" } else { "" }
+    "${prefix}${whole}.${pad}${frac_s}"
+}
+
+pub fn round4(value: f64) -> f64 {
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let scaled = (abs_v * 10000.0 + 0.5).to_u64().to_f64() / 10000.0
+    if neg { 0.0 - scaled } else { scaled }
+}

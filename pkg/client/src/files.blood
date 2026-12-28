@@ -1,0 +1,131 @@
+/// Gemini Files API resumable upload, inspect, and delete helpers.
+namespace gemini_client
+
+pub struct UploadedFile {
+    pub name: str
+    pub uri: str
+    pub mime_type: str
+    pub state: str
+}
+
+priv fn parse_uploaded_file(parsed: std.json.Value, fallback_mime: str) -> UploadedFile fails { gemini_core.GeminiError } {
+    let file_obj = parsed.get("file") catch { std.NotFound { .. } => parsed }
+    let uri = match file_obj.get_view("uri") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if uri.is_empty() {
+        fail gemini_core.GeminiError { kind: .Protocol, message: "Files API response missing file.uri" }
+    }
+    let name = match file_obj.get_view("name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let mime = match file_obj.get_view("mimeType") {
+        .Some(v) => v.as_str() ?? fallback_mime.clone(),
+        .None => fallback_mime.clone(),
+    }
+    let state = match file_obj.get_view("state") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    UploadedFile { name: name, uri: uri, mime_type: mime, state: state }
+}
+
+priv fn start_resumable_upload(
+    config: GeminiConfig,
+    api_key: str,
+    display_name: str,
+    mime_type: str,
+    num_bytes: u64,
+) -> str needs { http.Client } fails { gemini_core.GeminiError } {
+    let url = "${gemini_core.UPLOAD_BASE_URL_V1BETA}/files"
+    let meta = "{\"file\":{\"display_name\":${gemini_core.json_quote(display_name)}}}"
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_header("X-Goog-Upload-Protocol", "resumable")?
+            .with_header("X-Goog-Upload-Command", "start")?
+            .with_header("X-Goog-Upload-Header-Content-Length", std.text.show(num_bytes))?
+            .with_header("X-Goog-Upload-Header-Content-Type", mime_type)?
+            .with_json_body(meta)
+            .with_timeout(timeout_for(config.timeout_ms))
+    } catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "invalid upload start header: ${e}" }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "Upload start to ${url} failed: ${e}" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let body = std.text.from_utf8_slice(resp.body) ?? ""
+        fail gemini_core.GeminiError.from_status(resp.status, url, body)
+    }
+    match resp.headers.get("x-goog-upload-url") {
+        .Some(u) => {
+            if !u.starts_with("https://") {
+                fail gemini_core.GeminiError { kind: .Protocol, message: "Refusing non-HTTPS upload URL: ${u}" }
+            }
+            u
+        }
+        .None => fail gemini_core.GeminiError { kind: .Protocol, message: "Files API did not return x-goog-upload-url" },
+    }
+}
+
+pub fn upload_bytes(
+    config: GeminiConfig,
+    api_key: str,
+    display_name: str,
+    mime_type: str,
+    move raw: Vec<u8>,
+) -> UploadedFile needs { http.Client } fails { gemini_core.GeminiError } {
+    let len_str = std.text.show(raw.len())
+    let upload_url = start_resumable_upload(config, api_key, display_name, mime_type, raw.len())?
+    let req = try {
+        http.ClientRequest.post(upload_url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_header("Content-Length", len_str)?
+            .with_header("X-Goog-Upload-Offset", "0")?
+            .with_header("X-Goog-Upload-Command", "upload, finalize")?
+            .with_bytes_body(move raw)
+            .with_timeout(timeout_for(config.timeout_ms))
+    } catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "invalid upload finalize header: ${e}" }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "Upload finalize to ${upload_url} failed: ${e}" }
+    }
+    let parsed = parse_json_response(resp, upload_url)?
+    parse_uploaded_file(parsed, mime_type)?
+}
+
+pub fn upload_file(
+    config: GeminiConfig,
+    api_key: str,
+    path: str,
+    mime_type: str,
+) -> UploadedFile needs { http.Client, std.sys.Fs } fails { gemini_core.GeminiError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail gemini_core.GeminiError { kind: .Io, message: "File not found or unreadable: ${path}" }
+    }
+    let display = gemini_core.file_basename(path)
+    upload_bytes(config, api_key, display, mime_type, move raw)?
+}
+
+pub fn get_file(
+    config: GeminiConfig,
+    api_key: str,
+    file_name: str,
+) -> UploadedFile needs { http.Client } fails { gemini_core.GeminiError } {
+    let rel = if file_name.starts_with("files/") { "/${file_name}" } else { "/files/${file_name}" }
+    let parsed = get_json(config, api_key, rel)?
+    parse_uploaded_file(parsed, "application/octet-stream")?
+}
+
+pub fn delete_file(
+    config: GeminiConfig,
+    api_key: str,
+    file_name: str,
+) needs { http.Client } fails { gemini_core.GeminiError } {
+    let rel = if file_name.starts_with("files/") { "/${file_name}" } else { "/files/${file_name}" }
+    let _ = delete_json(config, api_key, rel)?
+}

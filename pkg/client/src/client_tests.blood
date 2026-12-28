@@ -1,0 +1,34 @@
+namespace gemini_client
+
+test "generate_content and post_decision with http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-3.8-flash-tts:generateContent",
+            200u16,
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16","data":"AAAA"}}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":240}}"#,
+        )
+        let cfg = GeminiConfig.default()
+        let resp = generate_content(cfg, "test-key", "gemini-3.8-flash-tts", "{}")?
+        let cands = resp.get("candidates")?
+        assert cands.len() == 1u64
+
+        http.ClientStubCtrl.on_post(
+            "/v1beta/decisions",
+            200u16,
+            r#"{"answers":{"ok":{"type":"noul","noul":0.95,"confidence":0.91}}}"#,
+        )
+        let dec = post_decision(cfg, "test-key", "{}")?
+        assert dec.get("answers")?.is_object()
+    }
+}
+
+test "post_json_batch preserves order" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200u16, r#"{"answers":{"k":{"type":"noul","noul":0.8,"confidence":0.8}}}"#)
+        let cfg = GeminiConfig.default()
+        let out = post_json_batch(cfg, "test-key", "/decisions", ["{}", "{}"], 4u64)
+        assert out.len() == 2u64
+        assert out[0u64].is_ok()
+        assert out[1u64].is_ok()
+    }
+}

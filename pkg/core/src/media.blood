@@ -1,0 +1,206 @@
+/// Pure media utilities: MIME types, labeled paths, SIMD base64, and native image downscaling.
+namespace gemini_core
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lb)
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn file_extension(path: str) -> str {
+    let last_slash: i64 = -1
+    let last_dot: i64 = -1
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_slash = i.to_i64()
+        } else if b == 46u8 {
+            last_dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_dot <= last_slash || last_dot < 0 { return "" }
+    let start = last_dot.to_u64()
+    if start == (last_slash + 1).to_u64() { return "" }
+    ascii_lower(path[start..path.len()].clone())
+}
+
+pub fn file_basename(path: str) -> str {
+    let last_slash: i64 = -1
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { last_slash = i.to_i64() }
+        i = i + 1u64
+    }
+    let start = if last_slash < 0 { 0u64 } else { (last_slash + 1).to_u64() }
+    path[start..path.len()].clone()
+}
+
+pub fn is_uri(source: str) -> bool {
+    source.starts_with("https://") || source.starts_with("http://") || source.starts_with("gs://")
+}
+
+pub fn parse_labeled_source(raw: str) -> (Option<str>, str) {
+    if is_uri(raw) { return (.None, raw.clone()) }
+    let eq = raw.find("=") catch { std.NotFound { .. } => return (.None, raw.clone()) }
+    let label = raw[0u64..eq].trim()
+    let target = raw[(eq + 1u64)..raw.len()].trim()
+    if label.is_empty() || target.is_empty() || label.contains("/") || label.contains("\\") {
+        return (.None, raw.clone())
+    }
+    (.Some(label), target)
+}
+
+pub fn image_mime_for_ext(ext: str) -> Option<str> {
+    if ext == ".png" { return .Some("image/png") }
+    if ext == ".jpg" || ext == ".jpeg" { return .Some("image/jpeg") }
+    if ext == ".webp" { return .Some("image/webp") }
+    if ext == ".heic" { return .Some("image/heic") }
+    if ext == ".heif" { return .Some("image/heif") }
+    if ext == ".gif" { return .Some("image/gif") }
+    if ext == ".bmp" { return .Some("image/bmp") }
+    if ext == ".tiff" || ext == ".tif" { return .Some("image/tiff") }
+    .None
+}
+
+pub fn audio_mime_for_ext(ext: str) -> Option<str> {
+    if ext == ".wav" { return .Some("audio/wav") }
+    if ext == ".mp3" { return .Some("audio/mpeg") }
+    if ext == ".aiff" { return .Some("audio/aiff") }
+    if ext == ".aac" { return .Some("audio/aac") }
+    if ext == ".ogg" { return .Some("audio/ogg") }
+    if ext == ".flac" { return .Some("audio/flac") }
+    if ext == ".m4a" { return .Some("audio/m4a") }
+    if ext == ".opus" { return .Some("audio/opus") }
+    if ext == ".webm" { return .Some("audio/webm") }
+    .None
+}
+
+pub fn video_mime_for_ext(ext: str) -> Option<str> {
+    if ext == ".mp4" { return .Some("video/mp4") }
+    if ext == ".mpeg" || ext == ".mpg" { return .Some("video/mpeg") }
+    if ext == ".mov" { return .Some("video/mov") }
+    if ext == ".avi" { return .Some("video/avi") }
+    if ext == ".webm" { return .Some("video/webm") }
+    if ext == ".wmv" { return .Some("video/wmv") }
+    if ext == ".flv" { return .Some("video/x-flv") }
+    if ext == ".3gp" { return .Some("video/3gpp") }
+    .None
+}
+
+pub fn document_mime_for_ext(ext: str) -> Option<str> {
+    if ext == ".pdf" { return .Some("application/pdf") }
+    .None
+}
+
+pub fn mime_type_for(path: str, kind: str) -> str fails { GeminiError } {
+    let ext = file_extension(path)
+    let found = if kind == "image" {
+        image_mime_for_ext(ext)
+    } else if kind == "audio" {
+        audio_mime_for_ext(ext)
+    } else if kind == "video" {
+        video_mime_for_ext(ext)
+    } else if kind == "document" {
+        document_mime_for_ext(ext)
+    } else {
+        fail GeminiError { kind: .InvalidInput, message: "Unsupported media kind '${kind}'." }
+    }
+    match found {
+        .Some(m) => m,
+        .None => fail GeminiError { kind: .InvalidInput, message: "Unsupported ${kind} file type '${ext}' for ${path}." },
+    }
+}
+
+pub fn detect_file_kind(path: str) -> str {
+    let ext = file_extension(path)
+    if image_mime_for_ext(ext).is_some() { return "image" }
+    if audio_mime_for_ext(ext).is_some() { return "audio" }
+    if video_mime_for_ext(ext).is_some() { return "video" }
+    if document_mime_for_ext(ext).is_some() { return "document" }
+    "text"
+}
+
+pub fn encode_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+pub fn decode_base64(text: str) -> Vec<u8> fails { GeminiError } {
+    std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard) catch {
+        std.Malformed { at } => fail GeminiError { kind: .Protocol, message: "invalid base64 at byte ${at}" }
+    }
+}
+
+pub fn parse_hex_rgb(raw: str) -> u32 fails { GeminiError } {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") { s[1u64..s.len()].clone() }
+        else if s.starts_with("0x") || s.starts_with("0X") { s[2u64..s.len()].clone() }
+        else { s.clone() }
+    if hex.len() != 6u64 {
+        fail GeminiError { kind: .InvalidInput, message: "invalid RGB hex color '${raw}' (expected 6 hex digits)" }
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b = hex.byte(i)
+        let nib: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else {
+            fail GeminiError { kind: .InvalidInput, message: "invalid hex digit in color '${raw}'" }
+        }
+        val = val * 16u32 + nib
+        i = i + 1u64
+    }
+    val
+}
+
+pub fn prepare_image_jpeg(
+    raw_bytes: [u8],
+    max_dim: u32,
+    quality: u32,
+    bg_rgb: u32,
+) -> Vec<u8> fails { GeminiError } {
+    let q = if quality < 1u32 { 1u32 } else if quality > 100u32 { 100u32 } else { quality }
+    let decoded = image.decode(raw_bytes, image.Caps.default()) catch {
+        e => fail GeminiError { kind: .InvalidInput, message: "failed to decode image: ${e}" }
+    }
+    let flat = image.flatten_rgba(decoded, bg_rgb) catch {
+        e => fail GeminiError { kind: .InvalidInput, message: "failed to flatten image RGBA: ${e}" }
+    }
+    let w = flat.w
+    let h = flat.h
+    let target = if max_dim > 0u32 && (w > max_dim || h > max_dim) {
+        let nw: u32 = if w >= h {
+            max_dim
+        } else {
+            let scaled = ((w.to_u64() * max_dim.to_u64() + (h.to_u64() / 2u64)) / h.to_u64()).to_u32()
+            if scaled < 1u32 { 1u32 } else { scaled }
+        }
+        let nh: u32 = if h >= w {
+            max_dim
+        } else {
+            let scaled = ((h.to_u64() * max_dim.to_u64() + (w.to_u64() / 2u64)) / w.to_u64()).to_u32()
+            if scaled < 1u32 { 1u32 } else { scaled }
+        }
+        image.resample(flat, nw, nh, .Lanczos) catch {
+            e => fail GeminiError { kind: .InvalidInput, message: "failed to resize image to ${nw}x${nh}: ${e}" }
+        }
+    } else {
+        flat
+    }
+    image.jpeg_encode_420(target, q) catch {
+        e => fail GeminiError { kind: .InvalidInput, message: "failed to encode JPEG: ${e}" }
+    }
+}

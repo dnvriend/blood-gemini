@@ -1,0 +1,230 @@
+/// Pure-Blood uncompressed PCM WAV codec and 127-tap Kaiser VHQ 24 kHz -> 48 kHz upsampler.
+namespace gemini_core
+
+pub const NATIVE_TTS_SAMPLE_RATE: u32 = 24_000u32
+pub const DEFAULT_TTS_SAMPLE_RATE: u32 = 48_000u32
+
+// -2.0 dB headroom trim (10^(-2/20)) before 24 -> 48 kHz upsampling prevents
+// inter-sample clipping on hot Gemini 3.8 TTS transients (~-0.4 dBFS).
+const HEADROOM_TRIM_NEG2DB: f64 = 0.7943282347242815
+
+// 32-tap half-kernel (127-tap equivalent linear-phase Kaiser beta=10.5 halfband FIR).
+// DC gain = 1.000000000000000, stopband attenuation >= 104.5 dB (>= 13.5 kHz) / >= 107.4 dB (>= 14 kHz).
+const HALFBAND_COEFFS: [f64; 32] = [
+    0.635845240523673,
+    -0.209890210290608,
+    0.123496786536118,
+    -0.085657676004398,
+    0.064054677091516,
+    -0.049885134418149,
+    0.039771312675643,
+    -0.032142039693055,
+    0.026168354109470,
+    -0.021371330540516,
+    0.017454028295195,
+    -0.014221196286384,
+    0.011537636301591,
+    -0.009305214507046,
+    0.007449542811745,
+    -0.005911977037072,
+    0.004644680930754,
+    -0.003607526265311,
+    0.002766124269836,
+    -0.002090567272906,
+    0.001554619694300,
+    -0.001135191963477,
+    0.000811988890827,
+    -0.000567260989458,
+    0.000385611715536,
+    -0.000253830320636,
+    0.000160731725981,
+    -0.000096993147680,
+    0.000054983101243,
+    -0.000028582508559,
+    0.000013000331729,
+    -0.000004587759900,
+]
+
+pub struct PcmAudio {
+    pub pcm: Vec<u8>
+    pub sample_rate: u32
+    pub channels: u16
+    pub sample_width: u16
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn has_tag(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    off + 4u64 <= b.len() && b[off] == a && b[off + 1u64] == c && b[off + 2u64] == d && b[off + 3u64] == e
+}
+
+/// Extract raw PCM bytes, sample rate, channel count, and byte width from either
+/// a RIFF WAV container (Gemini 3.8) or raw 24 kHz mono 16-bit PCM (Gemini 2.5).
+pub fn extract_pcm_and_rate(audio_data: [u8]) -> PcmAudio fails { GeminiError } {
+    // Check "RIFF" (0x52 0x49 0x46 0x46) and "WAVE" (0x57 0x41 0x56 0x45)
+    if audio_data.len() >= 12u64
+        && has_tag(audio_data, 0u64, 82u8, 73u8, 70u8, 70u8)
+        && has_tag(audio_data, 8u64, 87u8, 65u8, 86u8, 69u8)
+    {
+        let channels: u16 = 1u16
+        let sample_rate: u32 = NATIVE_TTS_SAMPLE_RATE
+        let sample_width: u16 = 2u16
+        let found_fmt = false
+        let off: u64 = 12u64
+        while off + 8u64 <= audio_data.len() {
+            let chunk_size = read_u32_le(audio_data, off + 4u64).to_u64()
+            let data_start = off + 8u64
+            let data_end = if data_start + chunk_size <= audio_data.len() {
+                data_start + chunk_size
+            } else {
+                audio_data.len()
+            }
+            // "fmt " = 102, 109, 116, 32
+            if has_tag(audio_data, off, 102u8, 109u8, 116u8, 32u8) && data_end - data_start >= 16u64 {
+                channels = read_u16_le(audio_data, data_start + 2u64)
+                sample_rate = read_u32_le(audio_data, data_start + 4u64)
+                let bits = read_u16_le(audio_data, data_start + 14u64)
+                sample_width = if bits >= 8u16 { bits / 8u16 } else { 2u16 }
+                found_fmt = true
+            }
+            // "data" = 100, 97, 116, 97
+            if has_tag(audio_data, off, 100u8, 97u8, 116u8, 97u8) {
+                let pcm: Vec<u8> = Vec.with_capacity(data_end - data_start)
+                let i = data_start
+                while i < data_end {
+                    pcm.push(audio_data[i])
+                    i = i + 1u64
+                }
+                return PcmAudio {
+                    pcm: pcm,
+                    sample_rate: if found_fmt { sample_rate } else { NATIVE_TTS_SAMPLE_RATE },
+                    channels: if found_fmt && channels > 0u16 { channels } else { 1u16 },
+                    sample_width: if found_fmt && sample_width > 0u16 { sample_width } else { 2u16 },
+                }
+            }
+            let padded = chunk_size + (chunk_size % 2u64)
+            off = data_start + padded
+        }
+        fail GeminiError { kind: .Protocol, message: "RIFF WAV container missing 'data' chunk" }
+    }
+    let pcm: Vec<u8> = Vec.with_capacity(audio_data.len())
+    let i: u64 = 0u64
+    while i < audio_data.len() {
+        pcm.push(audio_data[i])
+        i = i + 1u64
+    }
+    PcmAudio {
+        pcm: pcm,
+        sample_rate: NATIVE_TTS_SAMPLE_RATE,
+        channels: 1u16,
+        sample_width: 2u16,
+    }
+}
+
+priv fn clamp_f64_to_i16(v: f64) -> i16 {
+    let scaled = v * 32768.0
+    if scaled >= 32767.0 { return 32767i16 }
+    if scaled <= -32768.0 { return -32768i16 }
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_i16()
+    } else {
+        (scaled - 0.5).to_i64().to_i16()
+    }
+}
+
+priv fn push_i16_le(mut out: std.bytes.Bytes, s: i16) {
+    let u = s.to_i32()
+    let lo = (u & 0xff).to_u8()
+    let hi = ((u >> 8) & 0xff).to_u8()
+    out.push_byte(lo)
+    out.push_byte(hi)
+}
+
+/// Upsample mono 16-bit signed little-endian PCM by exact 2x (24 kHz -> 48 kHz)
+/// with -2.0 dB headroom trim and 127-tap Kaiser beta=10.5 linear-phase halfband FIR.
+pub fn upsample_2x_pcm16_mono(pcm: [u8]) -> Vec<u8> {
+    let n = pcm.len() / 2u64
+    if n == 0u64 { return [] }
+    let x: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let lo = pcm[i * 2u64].to_u16()
+        let hi = pcm[i * 2u64 + 1u64].to_u16()
+        let raw_u = lo | (hi << 8u16)
+        let signed = if raw_u >= 32768u16 { raw_u.to_i32() - 65536 } else { raw_u.to_i32() }
+        x.push((signed.to_f64() / 32768.0) * HEADROOM_TRIM_NEG2DB)
+        i = i + 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n * 4u64)
+    let ni = n.to_i64()
+    let idx: i64 = 0
+    while idx < ni {
+        // Even sample y[2*idx] = x[idx] (exact halfband zero-delay tap)
+        push_i16_le(mut out, clamp_f64_to_i16(x[idx.to_u64()]))
+
+        // Odd sample y[2*idx + 1] = sum_{k=0..31} h[k] * (x[idx - k] + x[idx + 1 + k])
+        let acc = 0.0
+        let k: i64 = 0
+        while k < 32 {
+            let left_i = idx - k
+            let right_i = idx + 1 + k
+            let lv = if left_i >= 0 && left_i < ni { x[left_i.to_u64()] } else { 0.0 }
+            let rv = if right_i >= 0 && right_i < ni { x[right_i.to_u64()] } else { 0.0 }
+            acc = acc + HALFBAND_COEFFS[k.to_u64()] * (lv + rv)
+            k = k + 1
+        }
+        push_i16_le(mut out, clamp_f64_to_i16(acc))
+        idx = idx + 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode raw PCM bytes into a standard 44-byte uncompressed RIFF PCM WAV container.
+pub fn encode_wav_pcm(pcm: [u8], sample_rate: u32, channels: u16, sample_width: u16) -> Vec<u8> {
+    let data_len = pcm.len().to_u32()
+    let riff_size = 36u32 + data_len
+    let byte_rate = sample_rate * channels.to_u32() * sample_width.to_u32()
+    let block_align = channels * sample_width
+    let bits_per_sample = sample_width * 8u16
+
+    let out = std.bytes.Bytes.with_capacity(44u64 + pcm.len())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16) // PCM uncompressed (comptype == NONE)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+    out.push_str("data")
+    out.push_u32_le(data_len)
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert raw Gemini TTS audio (raw PCM or RIFF WAV) to uncompressed WAV at `target_rate` (24000 or 48000).
+pub fn prepare_tts_wav(audio_data: [u8], target_rate: u32) -> Vec<u8> fails { GeminiError } {
+    if target_rate != 24_000u32 && target_rate != 48_000u32 {
+        fail GeminiError { kind: .InvalidInput, message: "Unsupported sample rate ${target_rate} (use 24000 or 48000)" }
+    }
+    let extracted = extract_pcm_and_rate(audio_data)?
+    let final_pcm = if target_rate == 48_000u32 && extracted.sample_rate == 24_000u32 && extracted.channels == 1u16 && extracted.sample_width == 2u16 {
+        upsample_2x_pcm16_mono(extracted.pcm)
+    } else {
+        extracted.pcm
+    }
+    encode_wav_pcm(final_pcm, target_rate, extracted.channels, extracted.sample_width)
+}

@@ -1,0 +1,254 @@
+/// Shared Google Gemini REST client over Blood's pooled `http.Client` (v1beta & v1alpha).
+namespace gemini_client
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000u64
+
+@derive(Copy, Eq)
+pub struct GeminiConfig {
+    pub api_version: gemini_core.ApiVersion = .V1Beta
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub max_retries: u64 = 2u64
+    pub max_response_bytes: u64 = 67_108_864u64
+}
+
+pub fn GeminiConfig.default() -> GeminiConfig { GeminiConfig {} }
+
+/// Resolve API key from explicit override or env vars.
+/// When `prefer_google_key` is true, checks `GOOGLE_API_KEY` before `GEMINI_API_KEY` (matches google-genai SDK).
+pub fn resolve_api_key(override_key: Option<str>, prefer_google_key: bool) -> str needs { std.sys.Env } fails { gemini_core.GeminiError } {
+    if override_key is .Some(k) {
+        if !k.is_empty() { return k.clone() }
+    }
+    let first_env = if prefer_google_key { gemini_core.GOOGLE_API_KEY_ENV } else { gemini_core.GEMINI_API_KEY_ENV }
+    let second_env = if prefer_google_key { gemini_core.GEMINI_API_KEY_ENV } else { gemini_core.GOOGLE_API_KEY_ENV }
+    if std.sys.Env.var(first_env) is .Some(k1) {
+        if !k1.is_empty() { return k1 }
+    }
+    if std.sys.Env.var(second_env) is .Some(k2) {
+        if !k2.is_empty() { return k2 }
+    }
+    fail gemini_core.GeminiError {
+        kind: .Unauthenticated,
+        message: "No API key. Pass --api-key or set GEMINI_API_KEY (or GOOGLE_API_KEY).",
+    }
+}
+
+pub fn timeout_for(timeout_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 15_000u64,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: 60_000u64,
+    }
+}
+
+pub fn parse_json_response(resp: http.ClientResponse, url: str) -> std.json.Value fails { gemini_core.GeminiError } {
+    let body_text = std.text.from_utf8_slice(resp.body) ?? ""
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail gemini_core.GeminiError.from_status(resp.status, url, body_text)
+    }
+    if body_text.trim().is_empty() {
+        return std.json.Value.Null
+    }
+    std.json.Value.parse(body_text) catch {
+        e => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            status: resp.status,
+            message: "invalid JSON response from ${url}: ${e}",
+        }
+    }
+}
+
+pub fn build_post_json_request(
+    config: GeminiConfig,
+    api_key: str,
+    url: str,
+    payload_json: str,
+) -> http.ClientRequest fails { gemini_core.GeminiError } {
+    try {
+        http.ClientRequest.post(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_json_body(payload_json)
+            .with_timeout(timeout_for(config.timeout_ms))
+            .with_max_response_bytes(config.max_response_bytes)
+    } catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "invalid HTTP header: ${e}" }
+    }
+}
+
+pub fn build_get_request(
+    config: GeminiConfig,
+    api_key: str,
+    url: str,
+) -> http.ClientRequest fails { gemini_core.GeminiError } {
+    try {
+        http.ClientRequest.get(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_timeout(timeout_for(config.timeout_ms))
+            .with_max_response_bytes(config.max_response_bytes)
+    } catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "invalid HTTP header: ${e}" }
+    }
+}
+
+pub fn build_delete_request(
+    config: GeminiConfig,
+    api_key: str,
+    url: str,
+) -> http.ClientRequest fails { gemini_core.GeminiError } {
+    try {
+        http.ClientRequest.delete(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_timeout(timeout_for(config.timeout_ms))
+            .with_max_response_bytes(config.max_response_bytes)
+    } catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "invalid HTTP header: ${e}" }
+    }
+}
+
+priv fn execute_post_once(
+    config: GeminiConfig,
+    api_key: str,
+    url: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    let req = build_post_json_request(config, api_key, url, payload_json)?
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "Request to ${url} failed: ${e}" }
+    }
+    parse_json_response(resp, url)?
+}
+
+pub fn post_json(
+    config: GeminiConfig,
+    api_key: str,
+    rel_path: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    let url = "${config.api_version.base_url()}${rel_path}"
+    let attempt: u64 = 0u64
+    while true {
+        let res: Result<std.json.Value, gemini_core.GeminiError> = try {
+            Result.Ok(execute_post_once(config, api_key, url, payload_json)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => return v,
+            .Err(err) => {
+                if attempt < config.max_retries && err.is_transient() {
+                    attempt = attempt + 1u64
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+    fail gemini_core.GeminiError { kind: .Transport, message: "Request to ${url} exhausted retries" }
+}
+
+pub fn get_json(
+    config: GeminiConfig,
+    api_key: str,
+    rel_path: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    let url = "${config.api_version.base_url()}${rel_path}"
+    let req = build_get_request(config, api_key, url)?
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "GET ${url} failed: ${e}" }
+    }
+    parse_json_response(resp, url)?
+}
+
+pub fn delete_json(
+    config: GeminiConfig,
+    api_key: str,
+    rel_path: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    let url = "${config.api_version.base_url()}${rel_path}"
+    let req = build_delete_request(config, api_key, url)?
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "DELETE ${url} failed: ${e}" }
+    }
+    parse_json_response(resp, url)?
+}
+
+/// Send a batch of POST JSON payloads concurrently over Blood's pooled HTTP reactor, preserving order.
+pub fn post_json_batch(
+    config: GeminiConfig,
+    api_key: str,
+    rel_path: str,
+    payloads: [str],
+    concurrency: u64,
+) -> Vec<Result<std.json.Value, gemini_core.GeminiError>> needs { http.Client } {
+    let url = "${config.api_version.base_url()}${rel_path}"
+    let reqs: Vec<http.ClientRequest> = []
+    let i: u64 = 0u64
+    while i < payloads.len() {
+        let built: Result<http.ClientRequest, gemini_core.GeminiError> = try {
+            Result.Ok(build_post_json_request(config, api_key, url, payloads[i])?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match built {
+            .Ok(r) => reqs.push(r),
+            .Err(err) => return [Result.Err(err)],
+        }
+        i = i + 1u64
+    }
+    let eff = if concurrency < 1u64 { 1u64 } else { concurrency }
+    let raw_results = http.Client.execute_all(reqs, eff)
+    let out: Vec<Result<std.json.Value, gemini_core.GeminiError>> = []
+    let j: u64 = 0u64
+    while j < raw_results.len() {
+        match raw_results[j] {
+            .Err(he) => out.push(Result.Err(gemini_core.GeminiError {
+                kind: .Transport,
+                message: "Request to ${url} failed: ${he}",
+            })),
+            .Ok(resp) => {
+                let parsed: Result<std.json.Value, gemini_core.GeminiError> = try {
+                    Result.Ok(parse_json_response(resp, url)?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                out.push(parsed)
+            }
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+pub fn generate_content(
+    config: GeminiConfig,
+    api_key: str,
+    model: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    post_json(config, api_key, "/models/${model}:generateContent", payload_json)?
+}
+
+pub fn post_decision(
+    config: GeminiConfig,
+    api_key: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    post_json(config, api_key, "/decisions", payload_json)?
+}
+
+pub fn create_interaction(
+    config: GeminiConfig,
+    api_key: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    post_json(config, api_key, "/interactions", payload_json)?
+}
+
+pub fn get_interaction(
+    config: GeminiConfig,
+    api_key: str,
+    interaction_id: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    get_json(config, api_key, "/interactions/${interaction_id}")?
+}
