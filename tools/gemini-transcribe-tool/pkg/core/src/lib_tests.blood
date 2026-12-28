@@ -1,0 +1,214 @@
+/// Pure unit tests for gemini_transcribe_tool_core (caps: []).
+namespace gemini_transcribe_tool_core
+
+test "transcription config auto-detect, full verbatim, and smart" {
+    let auto_cfg = build_transcription_config_json(TranscribeOptions { diarization: false, timestamps: false })
+    assert auto_cfg == "{\"mode\":{\"type\":\"verbatim\"}}"
+
+    let full_cfg = build_transcription_config_json(TranscribeOptions {
+        language_codes: ["nl-NL"],
+        vocabulary: ["Kubernetes"],
+        mode: .Verbatim,
+        diarization: true,
+        timestamps: true,
+    })
+    assert full_cfg == "{\"language_codes\":[\"nl-NL\"],\"custom_vocabulary\":[\"Kubernetes\"],\"mode\":{\"type\":\"verbatim\",\"diarization_mode\":\"speaker\",\"timestamp_granularities\":[\"word\"]}}"
+
+    let smart_cfg = build_transcription_config_json(TranscribeOptions {
+        mode: .Smart,
+        diarization: false,
+        timestamps: false,
+    })
+    assert smart_cfg == "{\"mode\":\"smart\"}"
+
+    let req = build_interaction_request_json(InteractionRequest {
+        model: DEFAULT_MODEL,
+        uri: "https://example.invalid/files/1",
+        mime_type: "audio/mp4",
+        config_json: full_cfg,
+    })
+    assert req.contains("\"model\":\"gemini-3.5-transcribe\"")
+    assert req.contains("\"type\":\"user_input\"")
+    assert req.contains("\"mime_type\":\"audio/mp4\"")
+}
+
+test "option validation and vocabulary cap" {
+    let errs = validate_options(TranscribeOptions { mode: .Smart, diarization: true, timestamps: true })
+    assert errs.len() == 2u64
+
+    let ok_vocab: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 100u64 { ok_vocab.push("term"); i = i + 1u64 }
+    assert validate_options(TranscribeOptions { mode: .Verbatim, diarization: true, timestamps: true, vocabulary: ok_vocab }).is_empty()
+
+    let big_vocab: Vec<str> = []
+    let j: u64 = 0u64
+    while j < 1001u64 { big_vocab.push("x"); j = j + 1u64 }
+    let cap_errs = validate_options(TranscribeOptions { mode: .Verbatim, diarization: false, timestamps: false, vocabulary: big_vocab })
+    assert cap_errs.len() == 1u64
+    assert cap_errs[0u64].contains("1000")
+}
+
+test "mime guessing and language codes" {
+    assert guess_mime("a.M4A")? == "audio/mp4"
+    assert guess_mime("clip.wav")? == "audio/wav"
+    assert guess_mime("show.mp3")? == "audio/mp3"
+    assert guess_mime("clip.mp4")? == "video/mp4"
+
+    let bad = try {
+        let _ = guess_mime("notes.txt")?
+        false
+    } catch {
+        gemini_core.GeminiError { .. } => true
+    }
+    assert bad
+
+    assert all_language_codes().len() == 82u64
+    assert is_valid_language_code("nl-NL")
+    assert is_valid_language_code("en-US")
+    assert !is_valid_language_code("xx-YY")
+    assert validate_language_codes(["nl-NL", "xx-YY"]).len() == 1u64
+}
+
+test "chunk planning and validation" {
+    let single = plan_chunks(600.0, 3600.0, 30.0)?
+    assert single.len() == 1u64
+    assert single[0u64].start == 0.0
+    assert single[0u64].end == 600.0
+
+    let chunks = plan_chunks(200.0, 100.0, 10.0)?
+    assert chunks.len() == 3u64
+    assert chunks[0u64] == Chunk { start: 0.0, end: 100.0 }
+    assert chunks[1u64] == Chunk { start: 90.0, end: 190.0 }
+    assert chunks[2u64] == Chunk { start: 180.0, end: 200.0 }
+
+    let exact = plan_chunks(200.0, 100.0, 0.0)?
+    assert exact.len() == 2u64
+    assert exact[1u64].start == 100.0
+
+    let capped = plan_chunks(100.0, 100.0, 90.0)?
+    assert capped.len() == 1u64
+
+    let bad_dur = try { let _ = plan_chunks(0.0, 60.0, 0.0)?; false } catch { gemini_core.GeminiError { .. } => true }
+    let bad_len = try { let _ = plan_chunks(60.0, -5.0, 0.0)?; false } catch { gemini_core.GeminiError { .. } => true }
+    let bad_ovl = try { let _ = plan_chunks(60.0, 60.0, -1.0)?; false } catch { gemini_core.GeminiError { .. } => true }
+    assert bad_dur && bad_len && bad_ovl
+
+    assert effective_max_chunk_seconds(TranscribeOptions { diarization: false, timestamps: false }, .None) == DEFAULT_MAX_CHUNK_SECONDS
+    assert effective_max_chunk_seconds(TranscribeOptions { diarization: true, timestamps: false }, .None) == FEATURE_MAX_CHUNK_SECONDS
+    assert effective_max_chunk_seconds(TranscribeOptions { diarization: false, timestamps: false }, .Some(10.0)) == 600.0
+}
+
+test "parse_offset, shift_words, and dedupe_overlap" {
+    assert parse_offset("12.3s") == .Some(12.3)
+    assert parse_offset("") == .None
+    assert parse_offset("bogus") == .None
+
+    let first: Vec<Word> = [
+        Word { text: "hallo", start: .Some(0.0), end: .Some(0.5), speaker: .Some("spk_1") },
+        Word { text: "wereld", start: .Some(5.0), end: .Some(5.5), speaker: .Some("spk_1") },
+    ]
+    let second: Vec<Word> = [
+        Word { text: "wereld", start: .Some(0.1), end: .Some(0.7), speaker: .Some("spk_1") },
+        Word { text: "dag", start: .Some(1.0), end: .Some(1.5), speaker: .Some("spk_2") },
+    ]
+    let chunks = [Chunk { start: 0.0, end: 10.0 }, Chunk { start: 9.8, end: 10.0 }]
+    let merged = dedupe_overlap([first, second], chunks)
+    assert merged.len() == 3u64
+    assert merged[0u64].text == "hallo"
+    assert merged[1u64].text == "wereld"
+    assert merged[2u64].text == "dag"
+    assert merged[2u64].start == .Some(10.8)
+
+    let shifted = shift_words([
+        Word { text: "hey", start: .Some(1.0), end: .Some(2.0), speaker: .Some("spk_9") },
+        Word { text: "untimed" },
+    ], 10.0)
+    assert shifted[0u64].start == .Some(11.0)
+    assert shifted[0u64].end == .Some(12.0)
+    assert shifted[1u64].start == .None
+    assert shifted[1u64].end == .None
+}
+
+test "clocks, speaker turns, and text/srt/vtt/markdown/json rendering" {
+    assert format_clock(75.0, false) == "01:15"
+    assert format_clock(3675.25, false) == "01:01:15"
+    assert format_clock(3675.25, true) == "01:01:15,250"
+    assert format_vtt_clock(3675.25) == "01:01:15.250"
+    assert format_short_clock(3675.0) == "1:01:15"
+
+    let words = [
+        Word { text: "hallo", start: .Some(0.0), end: .Some(0.5), speaker: .Some("spk_1") },
+        Word { text: "daar", start: .Some(0.6), end: .Some(1.0), speaker: .Some("spk_1") },
+        Word { text: "hoi", start: .Some(1.2), end: .Some(1.6), speaker: .Some("spk_2") },
+    ]
+    let turns = build_speaker_turns(words)
+    assert turns.len() == 2u64
+    assert turns[0u64].text == "hallo daar"
+    assert turns[1u64].speaker == .Some("spk_2")
+
+    let text = render_text(words, true)
+    assert text.contains("[spk_1] (00:00) hallo daar")
+    assert text.contains("[spk_2] (00:01) hoi")
+
+    let srt = render_srt(words)
+    assert srt.contains("00:00:00,000 --> 00:00:01,000")
+    assert srt.contains("[spk_2] hoi")
+
+    let vtt = render_vtt(words)
+    assert vtt.starts_with("WEBVTT")
+    assert vtt.contains("00:00:00.000 --> 00:00:01.000")
+    assert vtt.contains("<v spk_2>hoi")
+
+    let md = render_markdown(words, "hallo daar hoi", true)
+    assert md.contains("**spk_1** *(00:00)*: hallo daar")
+
+    let js = render_json(words, "hallo daar hoi")
+    assert js.contains("\"text\": \"hallo daar hoi\"")
+    assert js.contains("\"speaker\": \"spk_1\"")
+}
+
+test "pricing estimates, ffprobe parsing, and interaction response extraction" {
+    assert estimate_audio_tokens(60.0) == 1500u64
+    assert estimate_text_tokens("abcd") == 1u64
+    assert estimate_text_tokens("") == 0u64
+    let c = estimate_cost(60.0, "abcd")
+    assert c.estimated
+    assert c.format().contains("estimated")
+    let combined = total_cost([c, c])
+    assert combined.audio_tokens == 3000u64
+
+    let dur = parse_ffprobe_duration(r#"{"format":{"duration":"12.500"}}"#, "clip.wav")?
+    assert dur == 12.5
+
+    let raw_resp = r#"{"steps":[{"type":"model_output","content":[{"type":"text","text":"hello world","annotations":[{"type":"word_info","text":"hello","start_offset":"0.100s","end_offset":"0.400s","speaker":"spk:0"},{"type":"word_info","text":"world","start_offset":"0.500s","end_offset":"0.900s","speaker":"spk:0"}]}]}],"usage":{"total_input_tokens":50,"total_output_tokens":10}}"#
+    let parsed = std.json.Value.parse(raw_resp)?
+    assert extract_output_text(parsed) == "hello world"
+    let ws = extract_words(parsed)
+    assert ws.len() == 2u64
+    assert ws[0u64].speaker == .Some("spk:0")
+    assert ws[1u64].end == .Some(0.9)
+    assert extract_usage(parsed) == .Some((50u64, 10u64))
+
+    assert completion_script("zsh")?.contains("#compdef gemini-transcribe-tool")
+    assert completion_script("bash")?.contains("complete -o default")
+}
+
+test "wav_duration_seconds parses valid PCM WAV" {
+    let b = std.bytes.Bytes.with_capacity(44u64)
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + 48_000u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(24_000u32)
+    b.push_u32_le(48_000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(48_000u32)
+    let dur = wav_duration_seconds(std.bytes.Bytes.into_vec(move b))
+    assert dur == .Some(1.0)
+}

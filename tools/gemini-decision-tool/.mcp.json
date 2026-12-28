@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-decision-tool": {
+      "command": "gemini-decision-tool",
+      "args": ["mcp"]
+    }
+  }
+}

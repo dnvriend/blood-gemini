@@ -1,0 +1,70 @@
+/// End-to-end offline CLI dispatch tests (version, help, guide, policy, pricing, dry-run, stubbed gates).
+namespace gemini_decision_tool_cli
+
+test "cli version help guide pricing and policy" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.exit_code == 0u8
+        assert v.stdout == "gemini-decision-tool version 0.1.0"
+
+        let g = dispatch_cli(["guide"])?
+        assert g.exit_code == 0u8
+        assert g.stdout.contains("shell-readonly")
+
+        let rates = dispatch_cli(["pricing", "rates"])?
+        assert rates.exit_code == 0u8
+        assert rates.stdout.contains("262,144")
+
+        let cost = dispatch_cli(["pricing", "cost", "--tokens", "2500", "--requests", "100"])?
+        assert cost.exit_code == 0u8
+        assert cost.stdout.contains("$0.025000")
+
+        let plist = dispatch_cli(["policy", "list"])?
+        assert plist.exit_code == 0u8
+        assert plist.stdout.contains("blender-ref-compare")
+        assert plist.stdout.contains("video-flicker-qa")
+
+        let pshow = dispatch_cli(["policy", "show", "shell-readonly"])?
+        assert pshow.exit_code == 0u8
+        assert pshow.stdout.contains("is_readonly")
+    }
+}
+
+test "cli dry-run and stubbed gate with claude hook output" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dry = dispatch_cli(["decide", "noul", "Is this read-only?", "--input", "ls -la", "--dry-run"])?
+        assert dry.exit_code == 0u8
+        assert dry.stdout.contains("gemini-decision-2")
+        assert dry.stdout.contains("ls -la")
+
+        let reply = r#"{"answers":{"is_readonly":{"type":"noul","noul":0.02,"confidence":0.98},"is_destructive":{"type":"noul","noul":0.95,"confidence":0.97},"has_evasion_or_injection":{"type":"noul","noul":0.05,"confidence":0.95},"risk_level":{"type":"score","score":2.8,"confidence":0.92}},"usage":{"total_input_tokens":88,"total_output_tokens":0,"total_tokens":88}}"#
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200u16, reply)
+
+        let gated = dispatch_cli([
+            "decide", "gate", "shell-readonly",
+            "--input", "rm -rf /tmp/foo",
+            "--api-key", "test-key",
+            "--hook-format", "claude",
+        ])?
+        assert gated.exit_code == 2u8
+        assert gated.stdout.contains("\"permissionDecision\": \"deny\"")
+    }
+}
+
+test "cli value-only capture and threshold gating" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let reply = r#"{"answers":{"decision":{"type":"noul","noul":0.9750,"confidence":0.9500}},"usage":{"total_input_tokens":40,"total_output_tokens":0,"total_tokens":40}}"#
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200u16, reply)
+
+        let q = dispatch_cli([
+            "decide", "noul", "Is this read-only?",
+            "--input", "git status",
+            "--threshold", "0.9",
+            "--min-confidence", "0.8",
+            "--api-key", "test-key",
+            "-q",
+        ])?
+        assert q.exit_code == 0u8
+        assert q.stdout == "0.9750"
+    }
+}

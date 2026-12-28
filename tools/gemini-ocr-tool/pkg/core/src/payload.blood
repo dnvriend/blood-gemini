@@ -1,0 +1,272 @@
+/// Pure Gemini v1alpha OCR payload builders, response extractors, Markdown assembly, and completions.
+namespace gemini_ocr_tool_core
+
+pub struct OcrRequestSpec {
+    pub mime_type: str
+    pub data_base64: str
+    pub prompt: str
+    pub thinking_level: str = "LOW"
+    pub media_resolution: str = ""
+}
+
+/// Build a Gemini v1alpha `generateContent` request payload for OCR.
+/// Supports part-level `mediaResolution` (v1alpha) and `generationConfig.thinkingConfig.thinkingLevel`.
+pub fn build_ocr_payload(spec: OcrRequestSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(spec.data_base64.len() + spec.prompt.len() + 256u64)
+    out.push_str("{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":")
+    gemini_core.push_json_str(mut out, spec.mime_type)
+    out.push_str(",\"data\":")
+    gemini_core.push_json_str(mut out, spec.data_base64)
+    out.push_str("}")
+    if !spec.media_resolution.is_empty() {
+        out.push_str(",\"mediaResolution\":{\"level\":")
+        gemini_core.push_json_str(mut out, spec.media_resolution)
+        out.push_str("}")
+    }
+    out.push_str("},{\"text\":")
+    gemini_core.push_json_str(mut out, spec.prompt)
+    out.push_str("}]}]")
+    if !spec.thinking_level.is_empty() {
+        out.push_str(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":")
+        gemini_core.push_json_str(mut out, spec.thinking_level)
+        out.push_str("}}")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// Extract concatenated non-thought text and token usage metadata from a Gemini generateContent response.
+pub fn extract_ocr_result(response: std.json.Value, file_name: str) -> OcrResult fails { OcrError } {
+    let cands = match response.get_view("candidates") {
+        .Some(c) => c,
+        .None => fail OcrError { message: "No text extracted from ${file_name}" },
+    }
+    if !cands.is_array() || cands.len() == 0u64 {
+        fail OcrError { message: "No text extracted from ${file_name}" }
+    }
+    let cand0 = match cands.at_view(0u64) {
+        .Some(c) => c,
+        .None => fail OcrError { message: "No text extracted from ${file_name}" },
+    }
+    let content = match cand0.get_view("content") {
+        .Some(c) => c,
+        .None => fail OcrError { message: "No text extracted from ${file_name}" },
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p,
+        .None => fail OcrError { message: "No text extracted from ${file_name}" },
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let found_text = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            let is_thought = match part.get_view("thought") {
+                .Some(tv) => tv.as_bool() ?? false,
+                .None => false,
+            }
+            if !is_thought {
+                if part.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(s) {
+                        text_buf.push_str(s)
+                        found_text = true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !found_text {
+        fail OcrError { message: "No text extracted from ${file_name}" }
+    }
+    let (in_tok, out_tok, tot_tok) = extract_token_usage(response)
+    OcrResult {
+        text: text_buf.to_str() ?? "",
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        total_tokens: tot_tok,
+    }
+}
+
+pub fn extract_token_usage(response: std.json.Value) -> (u64, u64, u64) {
+    let meta = match response.get_view("usageMetadata") {
+        .Some(m) => m,
+        .None => return (0u64, 0u64, 0u64),
+    }
+    if !meta.is_object() { return (0u64, 0u64, 0u64) }
+    let in_tok = match meta.get_view("promptTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let out_tok = match meta.get_view("candidatesTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let tot_tok = match meta.get_view("totalTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => in_tok + out_tok,
+    }
+    (in_tok, out_tok, tot_tok)
+}
+
+/// Assemble combined Markdown document matching Python `gemini-ocr-tool` output format verbatim.
+pub fn assemble_markdown(results: [DocSuccess], failed: [DocFailure]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < results.len() {
+        if i > 0u64 {
+            out.push_str("\n\n---\n\n")
+        }
+        out.push_str("<!-- Source: ")
+        out.push_str(results[i].file_name)
+        out.push_str(" -->\n\n")
+        out.push_str(results[i].result.text)
+        i = i + 1u64
+    }
+    if !failed.is_empty() {
+        out.push_str("\n\n---\n\n## Failed Documents\n\n")
+        let j: u64 = 0u64
+        while j < failed.len() {
+            out.push_str(failed[j].error_msg)
+            out.push_str("\n\n")
+            j = j + 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub struct BatchReport {
+    pub model: str
+    pub workers: u64
+    pub total: u64
+    pub succeeded: u64
+    pub failed_count: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub total_tokens: u64
+    pub estimated_cost_usd: f64
+    pub output_file: str
+}
+
+pub fn format_batch_summary(r: BatchReport) -> str {
+    let rule = "────────────────────────────────────────"
+    let usd = "$"
+    let in_s = gemini_core.format_commas_u64(r.input_tokens)
+    let out_s = gemini_core.format_commas_u64(r.output_tokens)
+    let tot_s = gemini_core.format_commas_u64(r.total_tokens)
+    let cost_s = gemini_core.format_fixed(r.estimated_cost_usd, 4u64)
+    let lines: Vec<str> = [
+        "Found ${r.total} documents to process (model: ${r.model})",
+        "Processing with ${r.workers} parallel workers...",
+        "",
+        "✓ Successfully processed ${r.succeeded}/${r.total} documents",
+    ]
+    if r.failed_count > 0u64 {
+        lines.push("✗ ${r.failed_count} documents failed (see errors in output)")
+    }
+    lines.push("")
+    lines.push(rule.clone())
+    lines.push("Token Usage & Cost")
+    lines.push(rule.clone())
+    lines.push("  Input tokens:  ${in_s}")
+    lines.push("  Output tokens: ${out_s}")
+    lines.push("  Total tokens:  ${tot_s}")
+    lines.push("")
+    lines.push("  Estimated cost: ${usd}${cost_s} USD")
+    lines.push(rule)
+    lines.push("  Pricing: ${usd}0.50/1M input, ${usd}3.00/1M output")
+    lines.push("✓ Output written to: ${r.output_file}")
+    std.text.join(lines, "\n")
+}
+
+pub fn format_batch_json(r: BatchReport, results: [DocSuccess], failed: [DocFailure]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"model\":")
+    gemini_core.push_json_str(mut out, r.model)
+    out.push_str(",\"api_version\":\"v1alpha\",\"output_file\":")
+    gemini_core.push_json_str(mut out, r.output_file)
+    out.push_str(",\"total\":${r.total},\"succeeded\":${r.succeeded},\"failed\":${r.failed_count}")
+    out.push_str(",\"input_tokens\":${r.input_tokens},\"output_tokens\":${r.output_tokens},\"total_tokens\":${r.total_tokens}")
+    out.push_str(",\"estimated_cost_usd\":${gemini_core.format_fixed(r.estimated_cost_usd, 6u64)}")
+    out.push_str(",\"documents\":[")
+    let i: u64 = 0u64
+    while i < results.len() {
+        if i > 0u64 { out.push_str(",") }
+        let doc = results[i]
+        out.push_str("{\"file\":")
+        gemini_core.push_json_str(mut out, doc.file_name)
+        out.push_str(",\"path\":")
+        gemini_core.push_json_str(mut out, doc.path)
+        out.push_str(",\"status\":\"ok\",\"chars\":${doc.result.text.len()},\"input_tokens\":${doc.result.input_tokens},\"output_tokens\":${doc.result.output_tokens},\"total_tokens\":${doc.result.total_tokens}}")
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < failed.len() {
+        if results.len() > 0u64 || j > 0u64 { out.push_str(",") }
+        let fdoc = failed[j]
+        out.push_str("{\"file\":")
+        gemini_core.push_json_str(mut out, fdoc.file_name)
+        out.push_str(",\"path\":")
+        gemini_core.push_json_str(mut out, fdoc.path)
+        out.push_str(",\"status\":\"error\",\"error\":")
+        gemini_core.push_json_str(mut out, fdoc.error_msg)
+        out.push_str("}")
+        j = j + 1u64
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn completion_script(shell: str) -> str fails { OcrError } {
+    let k = gemini_core.ascii_lower(shell.trim())
+    if k == "bash" {
+        return std.text.join([
+            "# bash completion for gemini-ocr-tool",
+            "_gemini_ocr_tool_completions() {",
+            r#"  local cur="${COMP_WORDS[COMP_CWORD]}""#,
+            r#"  local cmds="ocr extract models presets completion guide mcp version help""#,
+            r#"  local opts="--model --max-workers --api-key --use-vertex --project --location --media-resolution --thinking-level --preset --prompt --max-dim --jpeg-quality --dry-run --json --verbose --version --help""#,
+            r#"  if [[ ${COMP_CWORD} -eq 1 ]]; then"#,
+            r#"    COMPREPLY=( $(compgen -W "${cmds} ${opts}" -- "${cur}") )"#,
+            "  else",
+            r#"    COMPREPLY=( $(compgen -W "${opts}" -f -- "${cur}") )"#,
+            "  fi",
+            "}",
+            "complete -F _gemini_ocr_tool_completions gemini-ocr-tool",
+        ], "\n")
+    }
+    if k == "zsh" {
+        return std.text.join([
+            "#compdef gemini-ocr-tool",
+            "_gemini_ocr_tool() {",
+            "  local -a commands",
+            "  commands=(",
+            "    'ocr:Batch OCR documents matching a glob pattern to Markdown'",
+            "    'extract:OCR a single image or PDF to stdout or a file'",
+            "    'models:List Gemini OCR models and aliases'",
+            "    'presets:List built-in OCR prompt presets'",
+            "    'completion:Generate shell completion script'",
+            "    'guide:Show agent-first CLI and MCP guide'",
+            "    'mcp:Start native stdio MCP server'",
+            "  )",
+            "  _arguments '*:file:_files'",
+            "  _describe 'command' commands",
+            "}",
+            "compdef _gemini_ocr_tool gemini-ocr-tool",
+        ], "\n")
+    }
+    if k == "fish" {
+        return std.text.join([
+            "# fish completion for gemini-ocr-tool",
+            "complete -c gemini-ocr-tool -n '__fish_use_subcommand' -a 'ocr extract models presets completion guide mcp'",
+            "complete -c gemini-ocr-tool -s m -l model -d 'Gemini model ID or alias'",
+            "complete -c gemini-ocr-tool -l max-workers -d 'Max parallel OCR requests'",
+            "complete -c gemini-ocr-tool -l media-resolution -a 'default low medium high ultra-high' -d 'v1alpha mediaResolution level'",
+            "complete -c gemini-ocr-tool -l thinking-level -a 'low minimal medium high none' -d 'Thinking level'",
+            "complete -c gemini-ocr-tool -l preset -a 'default plain tables structured handwriting' -d 'OCR prompt preset'",
+            "complete -c gemini-ocr-tool -l json -d 'Output structured JSON'",
+            "complete -c gemini-ocr-tool -l dry-run -d 'Preview v1alpha request payload'",
+        ], "\n")
+    }
+    fail OcrError { message: "Unsupported shell: ${shell} (supported: bash, zsh, fish)" }
+}

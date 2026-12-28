@@ -1,0 +1,44 @@
+/// Offline stub tests for HTTP client, Files API, and concurrent batch evaluation.
+namespace gemini_decision_tool_cli
+
+test "post_decision parses stubbed response" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"answers":{"ok":{"type":"noul","noul":0.94,"confidence":0.91}},"usage":{"total_input_tokens":12,"total_output_tokens":0,"total_tokens":12}}"#
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200u16, reply)
+        let q = gemini_decision_tool_core.single_question_map_json(
+            "ok",
+            gemini_decision_tool_core.noul_question_json("Safe?", .None, .None),
+        )
+        let payload = gemini_decision_tool_core.build_decision_payload_json(
+            .Decision2,
+            gemini_decision_tool_core.json_quote("ls -la"),
+            q,
+        )
+        let resp = post_decision("test-key", payload)?
+        let lines = gemini_decision_tool_core.format_answers(resp)
+        assert lines.len() == 1u64
+        assert lines[0u64] == "ok: noul=0.9400 confidence=0.9100"
+    }
+}
+
+test "run_batch evaluates multiple items preserving order and gates" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"answers":{"ok":{"type":"noul","noul":0.20,"confidence":0.90}},"usage":{"total_input_tokens":10,"total_output_tokens":0,"total_tokens":10}}"#
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 200u16, reply)
+        let q = gemini_decision_tool_core.single_question_map_json(
+            "ok",
+            gemini_decision_tool_core.noul_question_json("Safe?", .None, .None),
+        )
+        let rules = std.json.Value.parse(r#"{"ok":{"min_noul":0.80,"min_confidence":0.70,"on_fail":"block"}}"#)?
+        let items: Vec<BatchItem> = [
+            BatchItem { item_id: "a.txt", input_json: gemini_decision_tool_core.json_quote("hello") },
+            BatchItem { item_id: "b.txt", input_json: gemini_decision_tool_core.json_quote("world") },
+        ]
+        let results = run_batch(items, .Decision2, q, rules, "test-key", 4u64)
+        assert results.len() == 2u64
+        assert results[0u64].id == "a.txt"
+        assert results[0u64].verdict == "fail"
+        assert results[1u64].id == "b.txt"
+        assert results[1u64].verdict == "fail"
+    }
+}

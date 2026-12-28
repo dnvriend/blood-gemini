@@ -1,0 +1,259 @@
+/// Pure core types, MIME/path helpers, pricing rate card, and shell completions for gemini-music-tool.
+namespace gemini_music_tool_core
+
+pub const APP_NAME: str = "gemini-music-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const MAX_INPUT_IMAGES: u64 = 10u64
+
+pub const LYRIA_4_MODEL: str = "lyria-4"
+pub const SONG_MODEL: str = "lyria-3.5"
+pub const CLIP_MODEL: str = "lyria-3-clip-preview"
+
+pub fn version_line() -> str {
+    "${APP_NAME} version ${APP_VERSION}"
+}
+
+@derive(Copy, Eq)
+pub enum Model {
+    Lyria4
+    Song
+    Clip
+}
+
+pub fn Model.parse(raw: str) -> Model fails { gemini_core.GeminiError } {
+    if raw == LYRIA_4_MODEL { return .Lyria4 }
+    if raw == SONG_MODEL { return .Song }
+    if raw == CLIP_MODEL { return .Clip }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported model '${raw}'. Expected one of: lyria-4, lyria-3.5, lyria-3-clip-preview.",
+    }
+}
+
+pub fn Model.as_str(m: Model) -> str {
+    match m {
+        .Lyria4 => LYRIA_4_MODEL,
+        .Song => SONG_MODEL,
+        .Clip => CLIP_MODEL,
+    }
+}
+
+pub fn Model.rate_usd(m: Model) -> f64 {
+    match m {
+        .Lyria4 => 0.10,
+        .Song => 0.08,
+        .Clip => 0.04,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AudioFormat {
+    Wav
+    Mp3
+}
+
+pub fn AudioFormat.parse(raw: str) -> AudioFormat fails { gemini_core.GeminiError } {
+    let lower = gemini_core.ascii_lower(raw)
+    if lower == "wav" { return .Wav }
+    if lower == "mp3" { return .Mp3 }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported format '${raw}'. Expected 'wav' or 'mp3'.",
+    }
+}
+
+pub fn AudioFormat.as_str(f: AudioFormat) -> str {
+    match f {
+        .Wav => "wav",
+        .Mp3 => "mp3",
+    }
+}
+
+pub enum InputPart {
+    Text { text: str }
+    Image { data: str, mime_type: str }
+    AudioUri { uri: str, mime_type: str }
+}
+
+pub struct AudioBlock {
+    pub mime_type: str
+    pub data: str
+}
+
+/// Return the Lyria-supported image MIME type for a path (exact Python parity).
+pub fn image_mime_for_path(path: str) -> str fails { gemini_core.GeminiError } {
+    let ext = gemini_core.file_extension(path)
+    if ext == ".png" { return "image/png" }
+    if ext == ".jpg" || ext == ".jpeg" { return "image/jpeg" }
+    if ext == ".webp" { return "image/webp" }
+    if ext == ".heic" { return "image/heic" }
+    if ext == ".heif" { return "image/heif" }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported image type '${ext}' for ${path}.",
+    }
+}
+
+/// Return the Lyria-supported audio MIME type for a path (exact Python parity: .m4a -> audio/mp4).
+pub fn audio_mime_for_path(path: str) -> str fails { gemini_core.GeminiError } {
+    let ext = gemini_core.file_extension(path)
+    if ext == ".wav" { return "audio/wav" }
+    if ext == ".mp3" { return "audio/mpeg" }
+    if ext == ".flac" { return "audio/flac" }
+    if ext == ".ogg" { return "audio/ogg" }
+    if ext == ".m4a" { return "audio/mp4" }
+    if ext == ".aac" { return "audio/aac" }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported audio type '${ext}' for ${path}.",
+    }
+}
+
+/// Return `out` when provided and non-empty, otherwise `<default_stem>.<format>`.
+pub fn resolve_output_path(out: Option<str>, audio_format: AudioFormat, default_stem: str) -> str {
+    if out is .Some(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    "${default_stem}.${audio_format.as_str()}"
+}
+
+/// Replace the extension of `out_path` with `suffix` (matching Python `out.with_name(f"{out.stem}{suffix}")`).
+pub fn sidecar_path(out_path: str, suffix: str) -> str {
+    let last_slash: i64 = -1
+    let last_dot: i64 = -1
+    let i: u64 = 0u64
+    while i < out_path.len() {
+        let b = out_path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_slash = i.to_i64()
+        } else if b == 46u8 {
+            last_dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    let name_start = if last_slash < 0 { 0u64 } else { (last_slash + 1).to_u64() }
+    let stem_end = if last_dot > last_slash && last_dot.to_u64() > name_start {
+        last_dot.to_u64()
+    } else {
+        out_path.len()
+    }
+    "${out_path[0u64..stem_end]}${suffix}"
+}
+
+pub fn estimate_cost(model: Model, count: u64) -> f64 {
+    let cents = (model.rate_usd() * count.to_f64() * 100.0 + 0.5).to_u64()
+    cents.to_f64() / 100.0
+}
+
+pub fn format_cost_line(model: Model, count: u64) -> str {
+    let rate = gemini_core.format_fixed(model.rate_usd(), 2u64)
+    let total = gemini_core.format_fixed(estimate_cost(model, count), 2u64)
+    let usd = "$"
+    "${model.as_str()}: ${count} request(s) x ${usd}${rate} = ${usd}${total}"
+}
+
+pub fn format_cost_json(model: Model, count: u64) -> str {
+    let rate = gemini_core.format_fixed(model.rate_usd(), 2u64)
+    let total = gemini_core.format_fixed(estimate_cost(model, count), 2u64)
+    let compact = "{\"model\":${gemini_core.json_quote(model.as_str())},\"count\":${count},\"rate_usd\":${rate},\"total_usd\":${total}}"
+    gemini_core.dump_json_pretty(compact)
+}
+
+pub fn format_rates_table() -> str {
+    let raw = r#"
+model                   duration        audio           format   price/request
+lyria-4 (default)       45s - 5 min     48 kHz stereo   wav/mp3  $0.10
+lyria-3.5 (legacy)      full-length     44.1 kHz stereo wav/mp3  $0.08
+lyria-3-clip-preview    30 seconds      44.1 kHz stereo mp3      $0.04
+"#
+    raw.trim()
+}
+
+pub fn format_rates_json() -> str {
+    let compact = "[{\"model\":\"lyria-4\",\"default\":true,\"duration\":\"45s - 5 min\",\"audio\":\"48 kHz stereo\",\"format\":\"wav/mp3\",\"price_per_request_usd\":0.10},{\"model\":\"lyria-3.5\",\"default\":false,\"duration\":\"full-length\",\"audio\":\"44.1 kHz stereo\",\"format\":\"wav/mp3\",\"price_per_request_usd\":0.08},{\"model\":\"lyria-3-clip-preview\",\"default\":false,\"duration\":\"30 seconds\",\"audio\":\"44.1 kHz stereo\",\"format\":\"mp3\",\"price_per_request_usd\":0.04}]"
+    gemini_core.dump_json_pretty(compact)
+}
+
+pub fn completion_script(shell: str) -> str fails { gemini_core.GeminiError } {
+    let s = gemini_core.ascii_lower(shell)
+    if s == "bash" {
+        let raw = r#"
+_gemini_music_tool_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "music interactions files pricing completion guide mcp --version --help" -- "${cur}") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        music) COMPREPLY=( $(compgen -W "generate edit clip --help" -- "${cur}") ) ;;
+        interactions) COMPREPLY=( $(compgen -W "get --help" -- "${cur}") ) ;;
+        files) COMPREPLY=( $(compgen -W "upload get list delete --help" -- "${cur}") ) ;;
+        pricing) COMPREPLY=( $(compgen -W "cost rates --help" -- "${cur}") ) ;;
+        completion) COMPREPLY=( $(compgen -W "generate --help" -- "${cur}") ) ;;
+    esac
+}
+complete -F _gemini_music_tool_completions gemini-music-tool
+"#
+        return raw.trim()
+    }
+    if s == "zsh" {
+        let raw = r#"
+#compdef gemini-music-tool
+_gemini_music_tool() {
+    local -a commands
+    commands=(
+        'music:Generate or edit music with Lyria 4 / 3.5 / clip'
+        'interactions:Inspect Interactions API interactions'
+        'files:Upload, list, inspect, or delete Gemini Files API audio'
+        'pricing:Estimate Lyria costs offline'
+        'completion:Generate shell completion scripts'
+        'guide:Print 1-screen agent cheat sheet'
+        'mcp:Run native stdio MCP server'
+    )
+    _arguments '1:command:->cmd' '*::arg:->args'
+    case $state in
+        cmd) _describe 'command' commands ;;
+        args)
+            case $words[1] in
+                music) _values 'subcommand' generate edit clip ;;
+                interactions) _values 'subcommand' get ;;
+                files) _values 'subcommand' upload get list delete ;;
+                pricing) _values 'subcommand' cost rates ;;
+                completion) _values 'subcommand' generate ;;
+            esac
+            ;;
+    esac
+}
+compdef _gemini_music_tool gemini-music-tool
+"#
+        return raw.trim()
+    }
+    if s == "fish" {
+        let raw = r#"
+complete -c gemini-music-tool -f
+complete -c gemini-music-tool -n '__fish_use_subcommand' -a 'music interactions files pricing completion guide mcp'
+complete -c gemini-music-tool -n '__fish_seen_subcommand_from music' -a 'generate edit clip'
+complete -c gemini-music-tool -n '__fish_seen_subcommand_from interactions' -a 'get'
+complete -c gemini-music-tool -n '__fish_seen_subcommand_from files' -a 'upload get list delete'
+complete -c gemini-music-tool -n '__fish_seen_subcommand_from pricing' -a 'cost rates'
+complete -c gemini-music-tool -n '__fish_seen_subcommand_from completion' -a 'generate'
+"#
+        return raw.trim()
+    }
+    if s == "powershell" || s == "pwsh" {
+        let raw = r#"
+Register-ArgumentCompleter -Native -CommandName gemini-music-tool -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    @('music','interactions','files','pricing','completion','guide','mcp') |
+        Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+}
+"#
+        return raw.trim()
+    }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported shell '${shell}'. Supported shells: bash, zsh, fish, powershell, pwsh.",
+    }
+}

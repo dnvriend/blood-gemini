@@ -1,0 +1,42 @@
+/// Pure media helpers delegating to shared `gemini_core`.
+namespace gemini_decision_tool_core
+
+pub fn file_basename(path: str) -> str { gemini_core.file_basename(path) }
+pub fn is_uri(source: str) -> bool { gemini_core.is_uri(source) }
+pub fn parse_labeled_source(raw: str) -> (Option<str>, str) { gemini_core.parse_labeled_source(raw) }
+pub fn detect_file_kind(path: str) -> str { gemini_core.detect_file_kind(path) }
+pub fn encode_base64(bytes: [u8]) -> str { gemini_core.encode_base64(bytes) }
+
+pub fn mime_type_for(path: str, kind: str) -> str fails { CoreError } {
+    gemini_core.mime_type_for(path, kind) catch { e => fail CoreError { message: e.message } }
+}
+
+pub fn infer_uri_mime(uri: str, kind: str) -> str {
+    let q = uri.find("?") catch { std.NotFound { .. } => uri.len() }
+    let h = uri.find("#") catch { std.NotFound { .. } => uri.len() }
+    let end = if q < h { q } else { h }
+    let clean = uri[0u64..end]
+    mime_type_for(clean, kind) catch {
+        CoreError { .. } => {
+            if kind == "image" { "image/jpeg" }
+            else if kind == "audio" { "audio/wav" }
+            else if kind == "video" { "video/mp4" }
+            else { "application/pdf" }
+        }
+    }
+}
+
+pub fn parse_hex_rgb(raw: str) -> u32 fails { CoreError } {
+    gemini_core.parse_hex_rgb(raw) catch { e => fail CoreError { message: e.message } }
+}
+
+pub fn prepare_image_jpeg(
+    raw_bytes: [u8],
+    max_dim: u32,
+    quality: u32,
+    bg_rgb: u32,
+) -> Vec<u8> fails { CoreError } {
+    gemini_core.prepare_image_jpeg(raw_bytes, max_dim, quality, bg_rgb) catch {
+        e => fail CoreError { message: e.message }
+    }
+}

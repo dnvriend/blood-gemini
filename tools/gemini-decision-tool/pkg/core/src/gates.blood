@@ -1,0 +1,268 @@
+/// Policy gating, exit code resolution, and Claude Code / Antigravity PreToolUse hook formatting.
+namespace gemini_decision_tool_core
+
+@derive(std.Json, Eq)
+pub struct GateCheck {
+    pub key: str
+    pub verdict: str
+    pub value: str
+    pub confidence: f64
+    pub reason: str
+}
+
+@derive(std.Json, Eq)
+pub struct ClaudeHookSpecific {
+    pub hookEventName: str
+    pub permissionDecision: str
+    pub permissionDecisionReason: str
+}
+
+@derive(std.Json, Eq)
+pub struct ClaudeHookOutput {
+    pub hookSpecificOutput: ClaudeHookSpecific
+}
+
+pub fn verdict_to_exit_code(verdict: GateVerdict) -> u8 {
+    match verdict {
+        .Fail => EXIT_FAIL,
+        .Escalate => EXIT_ESCALATE,
+        .Pass => EXIT_PASS,
+    }
+}
+
+pub fn merge_verdicts(verdicts: [GateVerdict]) -> GateVerdict {
+    let has_escalate = false
+    let i: u64 = 0u64
+    while i < verdicts.len() {
+        if verdicts[i] == .Fail { return .Fail }
+        if verdicts[i] == .Escalate { has_escalate = true }
+        i = i + 1u64
+    }
+    if has_escalate { .Escalate } else { .Pass }
+}
+
+priv fn check_threshold_breach(answer: std.json.Value, rule: std.json.Value) -> Option<str> {
+    let a_type = match answer.get_view("type") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if a_type == "noul" {
+        let prob = json_f64_or(answer, "noul", 0.0)
+        if rule.get_view("min_noul") is .Some(v) {
+            if v.as_f64() is .Some(min_n) {
+                if prob < min_n {
+                    return .Some("noul=${format_fixed(prob, 4u64)} < min_noul=${format_fixed(min_n, 4u64)}")
+                }
+            }
+        }
+        if rule.get_view("max_noul") is .Some(v) {
+            if v.as_f64() is .Some(max_n) {
+                if prob > max_n {
+                    return .Some("noul=${format_fixed(prob, 4u64)} > max_noul=${format_fixed(max_n, 4u64)}")
+                }
+            }
+        }
+        return .None
+    }
+    if a_type == "choice" {
+        let chosen = match answer.get_view("choice") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if rule.get_view("allowed_choices") is .Some(av) {
+            if av.is_array() {
+                let matched = false
+                let i: u64 = 0u64
+                while i < av.len() {
+                    if av.at_view(i) is .Some(elem) {
+                        if (elem.as_str() ?? "") == chosen {
+                            matched = true
+                        }
+                    }
+                    i = i + 1u64
+                }
+                if !matched {
+                    return .Some("choice='${chosen}' not in ${av.encode()}")
+                }
+            }
+        }
+        return .None
+    }
+    if a_type == "score" {
+        let sc = json_f64_or(answer, "score", 0.0)
+        if rule.get_view("min_score") is .Some(v) {
+            if v.as_f64() is .Some(min_s) {
+                if sc < min_s {
+                    return .Some("score=${format_fixed(sc, 4u64)} < min_score=${format_fixed(min_s, 4u64)}")
+                }
+            }
+        }
+        if rule.get_view("max_score") is .Some(v) {
+            if v.as_f64() is .Some(max_s) {
+                if sc > max_s {
+                    return .Some("score=${format_fixed(sc, 4u64)} > max_score=${format_fixed(max_s, 4u64)}")
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn evaluate_rule(key: str, answer: std.json.Value, rule: std.json.Value) -> GateCheck {
+    let conf = json_f64_or(answer, "confidence", 0.0)
+    let value = extract_answer_value(answer)
+    if rule.get_view("min_confidence") is .Some(mc_v) {
+        if mc_v.as_f64() is .Some(min_c) {
+            if conf < min_c {
+                return GateCheck {
+                    key: key.clone(),
+                    verdict: "escalate",
+                    value: value,
+                    confidence: round4(conf),
+                    reason: "confidence=${format_fixed(conf, 4u64)} < min_confidence=${format_fixed(min_c, 4u64)}",
+                }
+            }
+        }
+    }
+    if check_threshold_breach(answer, rule) is .Some(breach) {
+        let on_fail = match rule.get_view("on_fail") {
+            .Some(v) => v.as_str() ?? "block",
+            .None => "block",
+        }
+        let verdict = if on_fail == "escalate" { "escalate" } else { "fail" }
+        return GateCheck {
+            key: key.clone(),
+            verdict: verdict,
+            value: value,
+            confidence: round4(conf),
+            reason: breach,
+        }
+    }
+    GateCheck {
+        key: key.clone(),
+        verdict: "pass",
+        value: value,
+        confidence: round4(conf),
+        reason: "ok",
+    }
+}
+
+pub fn evaluate_policy_gates(
+    response: std.json.Value,
+    rules_val: std.json.Value,
+) -> (GateVerdict, Vec<GateCheck>) {
+    let checks: Vec<GateCheck> = []
+    let verdicts: Vec<GateVerdict> = []
+    let answers = response.get("answers") catch { std.NotFound { .. } => std.json.Value.Null }
+    match rules_val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let rule = values[i]
+                if rule.is_object() {
+                    let ans_opt = answers.get_view(k)
+                    match ans_opt {
+                        .Some(ans) => {
+                            if ans.is_object() {
+                                let res = evaluate_rule(k, ans.clone(), rule)
+                                let v = if res.verdict == "fail" {
+                                    GateVerdict.Fail
+                                } else if res.verdict == "escalate" {
+                                    GateVerdict.Escalate
+                                } else {
+                                    GateVerdict.Pass
+                                }
+                                checks.push(res)
+                                verdicts.push(v)
+                            } else {
+                                checks.push(GateCheck {
+                                    key: k.clone(),
+                                    verdict: "fail",
+                                    value: "",
+                                    confidence: 0.0,
+                                    reason: "missing answer in API response",
+                                })
+                                verdicts.push(.Fail)
+                            }
+                        }
+                        .None => {
+                            checks.push(GateCheck {
+                                key: k.clone(),
+                                verdict: "fail",
+                                value: "",
+                                confidence: 0.0,
+                                reason: "missing answer in API response",
+                            })
+                            verdicts.push(.Fail)
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => ()
+    }
+    (merge_verdicts(verdicts), checks)
+}
+
+pub fn format_gate_report(verdict: GateVerdict, checks: [GateCheck]) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("verdict: ${verdict.as_upper()}")
+    let i: u64 = 0u64
+    while i < checks.len() {
+        let chk = checks[i]
+        let v = if chk.verdict == "fail" { "FAIL" }
+            else if chk.verdict == "escalate" { "ESCALATE" }
+            else { "PASS" }
+        lines.push("  [${v}] ${chk.key}: value=${chk.value} conf=${format_fixed(chk.confidence, 4u64)} (${chk.reason})")
+        i = i + 1u64
+    }
+    lines
+}
+
+pub fn format_claude_hook_output(verdict: GateVerdict, checks: [GateCheck]) -> ClaudeHookOutput {
+    let decision = match verdict {
+        .Pass => "allow",
+        .Fail => "deny",
+        .Escalate => "ask",
+    }
+    let flagged: Vec<str> = []
+    let i: u64 = 0u64
+    while i < checks.len() {
+        let c = checks[i]
+        if c.verdict != "pass" {
+            flagged.push("${c.key} (${c.reason})")
+        }
+        i = i + 1u64
+    }
+    let reason = if flagged.is_empty() {
+        "All policy checks passed."
+    } else {
+        std.text.join(flagged, "; ")
+    }
+    ClaudeHookOutput {
+        hookSpecificOutput: ClaudeHookSpecific {
+            hookEventName: "PreToolUse",
+            permissionDecision: decision,
+            permissionDecisionReason: reason,
+        },
+    }
+}
+
+pub fn batch_exit_code_from_verdicts(verdicts: [str]) -> u8 {
+    let has_escalate = false
+    let has_error = false
+    let i: u64 = 0u64
+    while i < verdicts.len() {
+        let v = verdicts[i]
+        if v == "fail" { return EXIT_FAIL }
+        if v == "escalate" { has_escalate = true }
+        if v == "error" { has_error = true }
+        i = i + 1u64
+    }
+    if has_escalate { return EXIT_ESCALATE }
+    if has_error { return EXIT_ERROR }
+    EXIT_PASS
+}

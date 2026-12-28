@@ -1,0 +1,544 @@
+/// Pure file validation, MIME detection, glob & gitignore matching, and local cache serialization.
+namespace gemini_file_search_tool_core
+
+pub struct ValidationResult {
+    pub ok: bool
+    pub skipped_empty: bool = false
+    pub message: str = ""
+}
+
+/// Detect MIME type for RAG document and source-code uploads (matching Python + Code-RAG parity).
+pub fn detect_mime_type(path: str) -> str {
+    let base = gemini_core.ascii_lower(gemini_core.file_basename(path))
+    if base.starts_with("dockerfile") { return "text/plain" }
+    let ext = gemini_core.file_extension(path)
+    if ext == ".pdf" { return "application/pdf" }
+    if ext == ".md" || ext == ".markdown" { return "text/markdown" }
+    if ext == ".txt" || ext == ".env" || ext == ".cs" || ext == ".dockerfile" { return "text/plain" }
+    if ext == ".toml" { return "text/toml" }
+    if ext == ".json" { return "application/json" }
+    if ext == ".csv" { return "text/csv" }
+    if ext == ".html" || ext == ".htm" { return "text/html" }
+    if ext == ".xml" { return "application/xml" }
+    if ext == ".yaml" || ext == ".yml" { return "text/yaml" }
+    if ext == ".docx" { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    if ext == ".xlsx" { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    if ext == ".pptx" { return "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+    if ext == ".py" { return "text/x-python" }
+    if ext == ".js" || ext == ".mjs" || ext == ".cjs" { return "text/javascript" }
+    if ext == ".ts" || ext == ".tsx" || ext == ".jsx" { return "text/plain" }
+    if ext == ".rs" || ext == ".go" || ext == ".java" || ext == ".kt" || ext == ".c" || ext == ".h" || ext == ".cpp" || ext == ".hpp" || ext == ".rb" || ext == ".php" || ext == ".swift" || ext == ".sh" || ext == ".bash" || ext == ".zsh" || ext == ".sql" || ext == ".blood" {
+        return "text/plain"
+    }
+    if gemini_core.image_mime_for_ext(ext) is .Some(m) { return m }
+    "application/octet-stream"
+}
+
+priv fn is_base64_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+/// Detect `data:image/<type>;base64,<50+ base64 chars>` in the first 10 KB of UTF-8 text.
+pub fn contains_base64_image(bytes: [u8]) -> bool {
+    let limit = if bytes.len() > 10_240u64 { 10_240u64 } else { bytes.len() }
+    let text = std.text.from_utf8_slice(bytes[0u64..limit]) ?? ""
+    if text.is_empty() { return false }
+    let pos: u64 = 0u64
+    let needle = "data:image/"
+    while pos + needle.len() < text.len() {
+        let rest = text[pos..text.len()].clone()
+        let found = rest.find(needle) catch { std.NotFound { .. } => return false }
+        let start = pos + found + needle.len()
+        let semi = text[start..text.len()].find(";base64,") catch { std.NotFound { .. } => return false }
+        let payload_start = start + semi + 8u64
+        let count: u64 = 0u64
+        let k = payload_start
+        while k < text.len() && is_base64_char(text.byte(k)) {
+            count = count + 1u64
+            if count >= 50u64 { return true }
+            k = k + 1u64
+        }
+        pos = start
+    }
+    false
+}
+
+/// Validate file size (0-byte, >50MB) and embedded base64 images before upload.
+pub fn validate_file_bytes(path: str, bytes: [u8], skip_validation: bool) -> ValidationResult {
+    if skip_validation {
+        return ValidationResult { ok: true }
+    }
+    if bytes.len() == 0u64 {
+        return ValidationResult {
+            ok: false,
+            skipped_empty: true,
+            message: "Empty file (0 bytes) - no content to index",
+        }
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        let mb = bytes.len().to_f64() / (1024.0 * 1024.0)
+        return ValidationResult {
+            ok: false,
+            message: "File too large (${gemini_core.format_fixed(mb, 1u64)}MB > 50MB): ${path}",
+        }
+    }
+    if contains_base64_image(bytes) {
+        return ValidationResult {
+            ok: false,
+            message: "File contains base64-encoded images which may cause upload failures. Use --skip-validation to bypass: ${path}",
+        }
+    }
+    ValidationResult { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Glob, skip-pattern, and .gitignore matching
+// ---------------------------------------------------------------------------
+
+pub fn has_wildcards(pattern: str) -> bool {
+    pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+}
+
+/// Split a glob pattern into `(base_dir_opt, rel_glob)`.
+pub fn split_glob_base(pattern: str) -> (Option<str>, str) {
+    let first_wc = pattern.len()
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 {
+            first_wc = i
+            break
+        }
+        i = i + 1u64
+    }
+    let last_slash = rfind_byte(pattern[0u64..first_wc].clone(), 47u8)
+    if last_slash < 0 {
+        return (.None, pattern.clone())
+    }
+    let base = if last_slash == 0 { "/" } else { pattern[0u64..last_slash.to_u64()].clone() }
+    let rel = pattern[(last_slash.to_u64() + 1u64)..pattern.len()].clone()
+    (.Some(base), rel)
+}
+
+/// Match a single path segment or filename against a glob pattern (`*`, `?`).
+pub fn fnmatch_segment(pat: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: i64 = -1
+    let star_t: u64 = 0u64
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == 63u8 || pat.byte(pi) == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < pat.len() && pat.byte(pi) == 42u8 {
+            star_p = pi.to_i64()
+            star_t = ti
+            pi = pi + 1u64
+        } else if star_p >= 0 {
+            pi = (star_p + 1).to_u64()
+            star_t = star_t + 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == pat.len()
+}
+
+pub fn split_path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            if i > start {
+                let seg = path[start..i].clone()
+                if seg != "." { out.push(seg) }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < path.len() {
+        let seg = path[start..path.len()].clone()
+        if seg != "." { out.push(seg) }
+    }
+    out
+}
+
+priv fn match_segments_rec(p_segs: [str], pi: u64, t_segs: [str], ti: u64) -> bool {
+    if pi == p_segs.len() { return ti == t_segs.len() }
+    if p_segs[pi] == "**" {
+        if match_segments_rec(p_segs, pi + 1u64, t_segs, ti) { return true }
+        if ti < t_segs.len() {
+            return match_segments_rec(p_segs, pi, t_segs, ti + 1u64)
+        }
+        return false
+    }
+    if ti == t_segs.len() { return false }
+    if fnmatch_segment(p_segs[pi], t_segs[ti]) {
+        return match_segments_rec(p_segs, pi + 1u64, t_segs, ti + 1u64)
+    }
+    false
+}
+
+/// Match a relative POSIX path against a glob pattern supporting `*`, `?`, and `**`.
+pub fn glob_match_path(pattern: str, rel_path: str) -> bool {
+    let p_segs = split_path_segments(pattern)
+    let t_segs = split_path_segments(rel_path)
+    match_segments_rec(p_segs, 0u64, t_segs, 0u64)
+}
+
+pub fn parse_gitignore_text(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= content.len() {
+        if i == content.len() || content.byte(i) == 10u8 {
+            let line = content[start..i].trim()
+            if !line.is_empty() && !line.starts_with("#") {
+                out.push(line)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn matches_gitignore_rule(rel_path: str, file_name: str, pattern: str) -> bool {
+    if pattern.ends_with("/") {
+        let dir_pat = pattern[0u64..(pattern.len() - 1u64)].clone()
+        let segs = split_path_segments(rel_path)
+        if segs.len() <= 1u64 { return false }
+        let i: u64 = 0u64
+        while i + 1u64 < segs.len() {
+            if fnmatch_segment(dir_pat, segs[i]) { return true }
+            i = i + 1u64
+        }
+        return false
+    }
+    if pattern.contains("/") {
+        return glob_match_path(pattern, rel_path)
+    }
+    if fnmatch_segment(pattern, file_name) { return true }
+    let segs = split_path_segments(rel_path)
+    let i: u64 = 0u64
+    while i < segs.len() {
+        if fnmatch_segment(pattern, segs[i]) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_builtin_skip(full_path: str, file_name: str) -> bool {
+    let pats = [
+        "__pycache__", ".pyc", ".pyo", ".pyd", ".so", ".dylib",
+        ".DS_Store", ".git", ".svn", ".hg", ".venv", "venv",
+        ".env/", "node_modules", ".egg-info", "dist", "build",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".coverage",
+    ]
+    let i: u64 = 0u64
+    while i < pats.len() {
+        if full_path.contains(pats[i]) || file_name.ends_with(pats[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn should_skip_path(full_path: str, rel_path: str, gitignore_patterns: [str]) -> bool {
+    let name = gemini_core.file_basename(full_path)
+    if is_builtin_skip(full_path, name) { return true }
+    let i: u64 = 0u64
+    while i < gitignore_patterns.len() {
+        if matches_gitignore_rule(rel_path, name, gitignore_patterns[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Local cache entry model, JSON serde, stats & report filtering
+// ---------------------------------------------------------------------------
+
+pub struct CacheEntry {
+    pub file_path: str
+    pub remote_id: Option<str> = .None
+    pub op_name: Option<str> = .None
+    pub op_done: bool = false
+    pub op_error_code: Option<i64> = .None
+    pub op_error_message: Option<str> = .None
+    pub hash: str = ""
+    pub mtime: f64 = 0.0
+    pub has_mtime: bool = false
+    pub last_uploaded: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct CacheStats {
+    pub total_files: u64 = 0u64
+    pub completed: u64 = 0u64
+    pub pending_operations: u64 = 0u64
+    pub failed_operations: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct CacheReportFilter {
+    pub pending_only: bool = false
+    pub errors_only: bool = false
+    pub completed_only: bool = false
+    pub show_all: bool = false
+}
+
+pub fn cache_entry_status(e: CacheEntry) -> str {
+    if e.remote_id is .Some(rid) {
+        if !rid.is_empty() { return "completed" }
+    }
+    if e.op_name is .Some(op) {
+        if !op.is_empty() {
+            if e.op_error_message.is_some() || e.op_done { return "failed" }
+            return "pending"
+        }
+    }
+    "unknown"
+}
+
+pub fn compute_cache_stats(entries: [CacheEntry]) -> CacheStats {
+    let completed: u64 = 0u64
+    let pending: u64 = 0u64
+    let failed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let st = cache_entry_status(entries[i])
+        if st == "completed" { completed = completed + 1u64 }
+        else if st == "pending" { pending = pending + 1u64 }
+        else if st == "failed" { failed = failed + 1u64 }
+        i = i + 1u64
+    }
+    CacheStats {
+        total_files: entries.len(),
+        completed: completed,
+        pending_operations: pending,
+        failed_operations: failed,
+    }
+}
+
+priv fn parse_cache_entry(file_path: str, obj: std.json.Value) -> CacheEntry {
+    let remote_id: Option<str> = match obj.get_view("remote_id") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let hash = match obj.get_view("hash") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let (has_mtime, mtime): (bool, f64) = match obj.get_view("mtime") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => (true, f),
+            .None => (false, 0.0),
+        },
+        .None => (false, 0.0),
+    }
+    let last_uploaded = match obj.get_view("last_uploaded") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let op_name: Option<str> = .None
+    let op_done = false
+    let op_err_code: Option<i64> = .None
+    let op_err_msg: Option<str> = .None
+    if obj.get_view("operation") is .Some(op_v) {
+        let op = op_v.clone()
+        op_name = match op.get_view("name") { .Some(v) => v.as_str(), .None => .None }
+        op_done = match op.get_view("done") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if op.get_view("error") is .Some(err_v) {
+            let err = err_v.clone()
+            op_err_code = match err.get_view("code") { .Some(v) => v.as_i64(), .None => .None }
+            op_err_msg = match err.get_view("message") { .Some(v) => v.as_str(), .None => .Some(err.encode()) }
+        }
+    }
+    CacheEntry {
+        file_path: file_path.clone(),
+        remote_id: remote_id,
+        op_name: op_name,
+        op_done: op_done,
+        op_error_code: op_err_code,
+        op_error_message: op_err_msg,
+        hash: hash,
+        mtime: mtime,
+        has_mtime: has_mtime,
+        last_uploaded: last_uploaded,
+    }
+}
+
+pub fn parse_cache_json(text: str) -> Vec<CacheEntry> {
+    let out: Vec<CacheEntry> = []
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
+    if val is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out.push(parse_cache_entry(keys[i].clone(), values[i].clone()))
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn serialize_cache_entry_val(e: CacheEntry) -> str {
+    let fields: Vec<str> = []
+    if e.remote_id is .Some(rid) {
+        fields.push("\"remote_id\":${gemini_core.json_quote(rid)}")
+    } else if e.op_name is .Some(opn) {
+        let done_s = if e.op_done { "true" } else { "false" }
+        let op_str = "{\"name\":${gemini_core.json_quote(opn)},\"done\":${done_s},\"metadata\":{}"
+        if e.op_error_message is .Some(em) {
+            op_str.push(",\"error\":{")
+            if e.op_error_code is .Some(ec) { op_str.push("\"code\":${ec},") }
+            op_str.push("\"message\":${gemini_core.json_quote(em)}}")
+        }
+        op_str.push("}")
+        fields.push("\"operation\":${op_str}")
+    }
+    if !e.hash.is_empty() {
+        fields.push("\"hash\":${gemini_core.json_quote(e.hash)}")
+    }
+    if e.has_mtime {
+        fields.push("\"mtime\":${gemini_core.format_fixed(e.mtime, 6u64)}")
+    }
+    if !e.last_uploaded.is_empty() {
+        fields.push("\"last_uploaded\":${gemini_core.json_quote(e.last_uploaded)}")
+    }
+    "{${join_csv(fields)}}"
+}
+
+pub fn serialize_cache_json(entries: [CacheEntry]) -> str {
+    let members: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        members.push("${gemini_core.json_quote(e.file_path)}:${serialize_cache_entry_val(e)}")
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("{${join_csv(members)}}")
+}
+
+pub fn upsert_cache_entry(mut entries: Vec<CacheEntry>, move entry: CacheEntry) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].file_path == entry.file_path {
+            entries[i] = move entry
+            return
+        }
+        i = i + 1u64
+    }
+    entries.push(move entry)
+}
+
+pub fn find_cache_entry(entries: [CacheEntry], abs_path: str) -> Option<CacheEntry> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].file_path == abs_path {
+            return .Some(CacheEntry {
+                file_path: entries[i].file_path.clone(),
+                remote_id: entries[i].remote_id.clone(),
+                op_name: entries[i].op_name.clone(),
+                op_done: entries[i].op_done,
+                op_error_code: entries[i].op_error_code,
+                op_error_message: entries[i].op_error_message.clone(),
+                hash: entries[i].hash.clone(),
+                mtime: entries[i].mtime,
+                has_mtime: entries[i].has_mtime,
+                last_uploaded: entries[i].last_uploaded.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn filter_cache_entries(entries: [CacheEntry], flt: CacheReportFilter) -> Vec<CacheEntry> {
+    let out: Vec<CacheEntry> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let st = cache_entry_status(e)
+        let keep = if flt.show_all {
+            true
+        } else if flt.pending_only {
+            st == "pending"
+        } else if flt.errors_only {
+            st == "failed"
+        } else if flt.completed_only {
+            st == "completed"
+        } else {
+            st == "pending"
+        }
+        if keep {
+            out.push(CacheEntry {
+                file_path: e.file_path.clone(),
+                remote_id: e.remote_id.clone(),
+                op_name: e.op_name.clone(),
+                op_done: e.op_done,
+                op_error_code: e.op_error_code,
+                op_error_message: e.op_error_message.clone(),
+                hash: e.hash.clone(),
+                mtime: e.mtime,
+                has_mtime: e.has_mtime,
+                last_uploaded: e.last_uploaded.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_cache_report_json(store: str, stats: CacheStats, files: [CacheEntry]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < files.len() {
+        let e = files[i]
+        let st = cache_entry_status(e)
+        let s = "{\"file\":${gemini_core.json_quote(e.file_path)},\"status\":${gemini_core.json_quote(st)}"
+        if !e.hash.is_empty() { s.push(",\"hash\":${gemini_core.json_quote(e.hash)}") }
+        if e.has_mtime { s.push(",\"mtime\":${gemini_core.format_fixed(e.mtime, 6u64)}") }
+        if !e.last_uploaded.is_empty() { s.push(",\"last_uploaded\":${gemini_core.json_quote(e.last_uploaded)}") }
+        if e.remote_id is .Some(rid) { s.push(",\"remote_id\":${gemini_core.json_quote(rid)}") }
+        if e.op_name is .Some(opn) { s.push(",\"operation\":${gemini_core.json_quote(opn)}") }
+        if e.op_error_message is .Some(em) {
+            s.push(",\"error\":{\"message\":${gemini_core.json_quote(em)}}")
+        } else if st == "failed" {
+            s.push(",\"error\":{\"message\":\"Operation done but no remote_id\"}")
+        }
+        s.push("}")
+        items.push(s)
+        i = i + 1u64
+    }
+    let body = "{\"store\":${gemini_core.json_quote(store)},\"stats\":{\"total_files\":${stats.total_files},\"completed\":${stats.completed},\"pending_operations\":${stats.pending_operations},\"failed_operations\":${stats.failed_operations}},\"files\":[${join_csv(items)}]}"
+    gemini_core.dump_json_pretty(body)
+}
+
+pub fn format_cache_report_text(store: str, stats: CacheStats, files: [CacheEntry]) -> str {
+    let out = "Cache Report for '${store}'\n============================================================\n\nSummary Statistics:\n  Total files: ${stats.total_files}\n  Completed: ${stats.completed}\n  Pending operations: ${stats.pending_operations}\n  Failed operations: ${stats.failed_operations}"
+    if !files.is_empty() {
+        out.push("\n\nFiles (${files.len()}):")
+        let i: u64 = 0u64
+        while i < files.len() {
+            let e = files[i]
+            let st = cache_entry_status(e)
+            out.push("\n  File: ${gemini_core.file_basename(e.file_path)}\n    Status: ${st}")
+            if e.remote_id is .Some(rid) { out.push("\n    Remote ID: ${rid}") }
+            if e.op_name is .Some(opn) { out.push("\n    Operation: ${opn}") }
+            if e.op_error_message is .Some(em) { out.push("\n    Error: ${em}") }
+            i = i + 1u64
+        }
+    }
+    out
+}

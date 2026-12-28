@@ -1,0 +1,101 @@
+/// Native stdio MCP server for gemini-google-search-tool over Blood's warm HTTP/TLS pool.
+namespace gemini_google_search_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpQueryArgs {
+    prompt: str
+    pro: bool = false
+    model: str = ""
+    add_citations: bool = false
+    include_metadata: bool = false
+    format: str = "json"
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_QUERY_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Question or search prompt to ground with Google Search."},"pro":{"type":"boolean","description":"Use gemini-2.5-pro instead of gemini-2.5-flash (default false)."},"model":{"type":"string","description":"Optional explicit Gemini model or alias (flash, pro, gemini-2.5-flash, gemini-2.5-pro)."},"add_citations":{"type":"boolean","description":"Insert inline [N](uri) citation links into response_text (default false)."},"include_metadata":{"type":"boolean","description":"Include grounding_metadata (web_search_queries, grounding_chunks, grounding_supports) in JSON output (default false)."},"format":{"type":"string","enum":["json","text"],"description":"Output format: json (default) or text (Markdown with ## Citations)."}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "google_search_query",
+                    "Query Gemini with Google Search grounding over a warm HTTP/TLS pool and return response text, citations, and optional grounding metadata.",
+                    mcp.Schema.parse(MCP_QUERY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "google_search_models",
+                    "List supported Gemini Google Search grounding models and aliases.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_google_search_tool_core.APP_NAME.clone(),
+            gemini_google_search_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini Google Search Grounding server over a warm TLS pool. Call google_search_query with a prompt; set add_citations=true for inline [N](uri) links and include_metadata=true for web_search_queries and grounding_supports.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env } {
+    try {
+        match call.name {
+            "google_search_query" => {
+                let a = call.decode<McpQueryArgs>()?
+                let model_opt: Option<str> = if a.model.is_empty() { Option.None } else { Option.Some(a.model) }
+                let model = gemini_google_search_tool_core.resolve_model(model_opt, a.pro) catch {
+                    e => fail CliError { message: e.message }
+                }
+                let text_output = if a.format == "text" {
+                    true
+                } else if a.format == "json" {
+                    false
+                } else {
+                    fail CliError { message: "Unsupported format '${a.format}' (use 'json' or 'text')" }
+                }
+                let res = execute_search_query(SearchExecRequest {
+                    prompt: a.prompt,
+                    model: model,
+                    add_citations: a.add_citations,
+                    text_output: text_output,
+                    include_metadata: a.include_metadata,
+                })?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "google_search_models" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                let pairs = gemini_google_search_tool_core.all_model_pairs()
+                let items: Vec<str> = []
+                let i: u64 = 0u64
+                while i < pairs.len() {
+                    let (alias, full) = pairs[i]
+                    items.push("{\"alias\":${gemini_core.json_quote(alias)},\"model\":${gemini_core.json_quote(full)}}")
+                    i = i + 1u64
+                }
+                mcp.Tool.Result.text(gemini_core.dump_json_pretty("[${std.text.join(items, ",")}]"))
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

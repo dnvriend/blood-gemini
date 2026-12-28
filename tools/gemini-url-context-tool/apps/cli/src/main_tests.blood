@@ -1,0 +1,77 @@
+namespace gemini_url_context_tool_cli
+
+test "cli version help guide and dry-run" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-url-context-tool, version 0.1.0"
+
+        let h = dispatch_cli(["--help"])?
+        assert h.stdout.contains("query")
+        assert h.stdout.contains("mcp")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("GEMINI_API_KEY")
+        assert g.stdout.contains("url_context")
+
+        let qh = dispatch_cli(["query", "--help"])?
+        assert qh.stdout.contains("--no-search-tool")
+        assert qh.stdout.contains("--stdin")
+
+        let dry_both = dispatch_cli(["query", "Summarize https://example.com", "--dry-run"])?
+        assert dry_both.stdout.contains("\"url_context\"")
+        assert dry_both.stdout.contains("\"google_search\"")
+
+        let dry_url_only = dispatch_cli(["query", "Summarize https://example.com", "--no-search-tool", "--dry-run"])?
+        assert dry_url_only.stdout.contains("\"url_context\"")
+        assert !dry_url_only.stdout.contains("google_search")
+    }
+}
+
+test "cli validation rejects conflicting or missing prompt" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let both_err = try {
+            let _ = dispatch_cli(["query", "Hello", "--stdin"])?
+            ""
+        } catch {
+            CliError { message } => message
+        }
+        assert both_err.contains("Cannot specify both PROMPT argument and --stdin flag")
+
+        let missing_err = try {
+            let _ = dispatch_cli(["query"])?
+            ""
+        } catch {
+            CliError { message } => message
+        }
+        assert missing_err.contains("PROMPT argument is required")
+    }
+}
+
+test "cli stubbed query formats json verbose text and no-search-tool" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let reply = r#"{"candidates":[{"content":{"parts":[{"text":"Example Domain is for illustrative examples."}]},"urlContextMetadata":{"urlMetadata":[{"retrievedUrl":"https://example.com","urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"}]},"groundingMetadata":{"webSearchQueries":["example.com"],"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example Domain"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":42,"text":"Example Domain is for illustrative examples."},"groundingChunkIndices":[0]}]}}]}"#
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-flash:generateContent", 200u16, reply)
+
+        let res_json = dispatch_cli(["query", "Summarize https://example.com", "--api-key", "test-key"])?
+        assert res_json.stderr.is_empty()
+        let parsed = std.json.Value.parse(res_json.stdout)?
+        assert (parsed.get_view("response_text") ?? std.json.Value.Null).as_str() == .Some("Example Domain is for illustrative examples.")
+        assert parsed.get_view("url_context_metadata") is .Some(_)
+        assert parsed.get_view("grounding_metadata") is .None
+
+        let res_verbose = dispatch_cli(["query", "Summarize https://example.com", "--verbose", "--api-key", "test-key"])?
+        assert res_verbose.stderr.contains("[INFO] Querying with model 'gemini-2.5-flash' and URL context tool")
+        assert res_verbose.stderr.contains("[INFO] Google Search tool enabled")
+        assert res_verbose.stderr.contains("[INFO] Query completed successfully")
+        let parsed_v = std.json.Value.parse(res_verbose.stdout)?
+        assert parsed_v.get_view("grounding_metadata") is .Some(_)
+
+        let res_nosearch = dispatch_cli(["query", "Summarize https://example.com", "--verbose", "--no-search-tool", "--api-key", "test-key"])?
+        assert res_nosearch.stderr.contains("[INFO] Google Search tool disabled")
+        let parsed_ns = std.json.Value.parse(res_nosearch.stdout)?
+        assert parsed_ns.get_view("grounding_metadata") is .None
+
+        let res_text = dispatch_cli(["query", "Summarize https://example.com", "--text", "--api-key", "test-key"])?
+        assert res_text.stdout == "Example Domain is for illustrative examples."
+    }
+}

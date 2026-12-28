@@ -1,0 +1,352 @@
+/// Pure Gemini Google Maps grounding request builders, groundingMetadata extractors,
+/// and JSON / Markdown formatters.
+namespace gemini_google_maps_tool_core
+
+pub struct MapsRequest {
+    pub query: str
+    pub lat_lon: Option<LatLng> = .None
+    pub enable_widget: bool = false
+}
+
+/// Build the `generateContent` JSON request body with `googleMaps` tool and optional `latLng`.
+pub fn build_maps_payload(req: MapsRequest) -> str fails { MapsError } {
+    if req.query.trim().is_empty() {
+        fail MapsError {
+            message: "Query cannot be empty. Provide QUERY_TEXT as argument or use --stdin.",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":[{\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut out, req.query)
+    out.push_str("}]}],\"tools\":[{\"googleMaps\":")
+    if req.enable_widget {
+        out.push_str("{\"enableWidget\":true}")
+    } else {
+        out.push_str("{}")
+    }
+    out.push_str("}]")
+    if req.lat_lon is .Some(loc) {
+        let valid = validate_lat_lon(loc.latitude, loc.longitude)?
+        out.push_str(",\"toolConfig\":{\"retrievalConfig\":{\"latLng\":{\"latitude\":${valid.latitude},\"longitude\":${valid.longitude}}}}")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn opt_str_field(obj: std.json.Value, camel: str, snake: str) -> Option<str> {
+    let v = match obj.get_view(camel) {
+        .Some(x) => Option.Some(x),
+        .None => obj.get_view(snake),
+    }
+    match v {
+        .Some(inner) => match inner.as_str() {
+            .Some(s) => Option.Some(s.clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn opt_i64_field(obj: std.json.Value, camel: str, snake: str) -> Option<i64> {
+    let v = match obj.get_view(camel) {
+        .Some(x) => Option.Some(x),
+        .None => obj.get_view(snake),
+    }
+    match v {
+        .Some(inner) => inner.as_i64(),
+        .None => Option.None,
+    }
+}
+
+priv fn parse_chunks(meta: std.json.Value) -> Vec<GroundingChunk> {
+    let out: Vec<GroundingChunk> = []
+    let arr_opt = match meta.get_view("groundingChunks") {
+        .Some(v) => Option.Some(v),
+        .None => meta.get_view("grounding_chunks"),
+    }
+    let arr = match arr_opt {
+        .Some(a) => a,
+        .None => return out,
+    }
+    if !arr.is_array() { return out }
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(chunk) {
+            if chunk.get_view("maps") is .Some(maps_obj) {
+                if maps_obj.is_object() {
+                    out.push(GroundingChunk {
+                        title: opt_str_field(maps_obj, "title", "title"),
+                        uri: opt_str_field(maps_obj, "uri", "uri"),
+                        place_id: opt_str_field(maps_obj, "placeId", "place_id"),
+                    })
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_index_array(sup: std.json.Value) -> Vec<i64> {
+    let indices: Vec<i64> = []
+    let idx_arr = match sup.get_view("groundingChunkIndices") {
+        .Some(v) => v,
+        .None => match sup.get_view("grounding_chunk_indices") {
+            .Some(v) => v,
+            .None => return indices,
+        },
+    }
+    if !idx_arr.is_array() { return indices }
+    let j: u64 = 0u64
+    while j < idx_arr.len() {
+        if idx_arr.at_view(j) is .Some(iv) {
+            if iv.as_i64() is .Some(n) { indices.push(n) }
+        }
+        j = j + 1u64
+    }
+    indices
+}
+
+priv fn parse_one_support(sup: std.json.Value) -> Option<GroundingSupport> {
+    let seg = match sup.get_view("segment") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if !seg.is_object() { return .None }
+    .Some(GroundingSupport {
+        segment: GroundingSegment {
+            start_index: opt_i64_field(seg, "startIndex", "start_index"),
+            end_index: opt_i64_field(seg, "endIndex", "end_index"),
+            text: opt_str_field(seg, "text", "text") ?? "",
+        },
+        grounding_chunk_indices: parse_index_array(sup),
+    })
+}
+
+priv fn parse_supports(meta: std.json.Value) -> Vec<GroundingSupport> {
+    let out: Vec<GroundingSupport> = []
+    let arr = match meta.get_view("groundingSupports") {
+        .Some(v) => v,
+        .None => match meta.get_view("grounding_supports") {
+            .Some(v) => v,
+            .None => return out,
+        },
+    }
+    if !arr.is_array() { return out }
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(sup) {
+            if parse_one_support(sup) is .Some(parsed) {
+                out.push(parsed)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Extract Google Maps groundingMetadata from a single Gemini candidate object.
+pub fn extract_grounding_metadata(candidate: std.json.Value) -> Option<GroundingMetadata> {
+    let meta_opt = match candidate.get_view("groundingMetadata") {
+        .Some(v) => Option.Some(v),
+        .None => candidate.get_view("grounding_metadata"),
+    }
+    let meta = match meta_opt {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if !meta.is_object() { return .None }
+    let chunks = parse_chunks(meta)
+    let supports = parse_supports(meta)
+    let token = opt_str_field(meta, "googleMapsWidgetContextToken", "google_maps_widget_context_token")
+    if chunks.is_empty() && supports.is_empty() && token is .None {
+        return .None
+    }
+    .Some(GroundingMetadata {
+        grounding_chunks: chunks,
+        grounding_supports: supports,
+        google_maps_widget_context_token: token,
+    })
+}
+
+priv fn extract_candidate_text(cand: std.json.Value) -> str {
+    let content = match cand.get_view("content") {
+        .Some(c) => c,
+        .None => return "",
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p,
+        .None => return "",
+    }
+    if !parts.is_array() { return "" }
+    let text_parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            if opt_str_field(part, "text", "text") is .Some(s) {
+                if !s.is_empty() { text_parts.push(s) }
+            }
+        }
+        i = i + 1u64
+    }
+    std.text.join(text_parts, "")
+}
+
+/// Extract response text and optional Google Maps grounding metadata from a `generateContent` JSON response.
+pub fn extract_maps_result(response: std.json.Value, include_grounding: bool) -> MapsQueryResult fails { MapsError } {
+    let cands = match response.get_view("candidates") {
+        .Some(c) => c,
+        .None => fail MapsError {
+            message: "API returned no response candidates. This may be due to:\n  - Rate limiting (too many requests)\n  - API service issues\n  - Query content filtering\n  - Invalid query format\nSuggestions:\n  - Wait a few seconds and try again\n  - Rephrase your query\n  - Check your API key has sufficient quota",
+        },
+    }
+    if !cands.is_array() || cands.len() == 0u64 {
+        fail MapsError {
+            message: "API returned no response candidates. This may be due to:\n  - Rate limiting (too many requests)\n  - API service issues\n  - Query content filtering\n  - Invalid query format\nSuggestions:\n  - Wait a few seconds and try again\n  - Rephrase your query\n  - Check your API key has sufficient quota",
+        }
+    }
+    let cand0 = match cands.at_view(0u64) {
+        .Some(c) => c,
+        .None => fail MapsError { message: "API returned empty response candidate." },
+    }
+    let response_text = extract_candidate_text(cand0)
+    if response_text.is_empty() {
+        fail MapsError {
+            message: "API returned empty response text. This may be due to:\n  - Content filtering or safety blocks\n  - Query processing issues\n  - Incomplete API response\nSuggestions:\n  - Rephrase your query\n  - Try a simpler or more specific query\n  - Wait a few seconds and try again",
+        }
+    }
+    let grounding: Option<GroundingMetadata> = if include_grounding {
+        extract_grounding_metadata(cand0)
+    } else {
+        Option.None
+    }
+    MapsQueryResult {
+        response_text: response_text,
+        grounding_metadata: grounding,
+    }
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => gemini_core.push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_i64_json(mut out: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(n) => out.push_str("${n}"),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_grounding_json(mut out: std.bytes.Bytes, meta: GroundingMetadata) {
+    out.push_str("{")
+    let wrote_any = false
+    if !meta.grounding_chunks.is_empty() {
+        out.push_str("\"grounding_chunks\":[")
+        let i: u64 = 0u64
+        while i < meta.grounding_chunks.len() {
+            if i > 0u64 { out.push_str(",") }
+            let c = meta.grounding_chunks[i]
+            out.push_str("{\"title\":")
+            push_opt_str_json(mut out, c.title)
+            out.push_str(",\"uri\":")
+            push_opt_str_json(mut out, c.uri)
+            out.push_str(",\"place_id\":")
+            push_opt_str_json(mut out, c.place_id)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]")
+        wrote_any = true
+    }
+    if !meta.grounding_supports.is_empty() {
+        if wrote_any { out.push_str(",") }
+        out.push_str("\"grounding_supports\":[")
+        let i: u64 = 0u64
+        while i < meta.grounding_supports.len() {
+            if i > 0u64 { out.push_str(",") }
+            let sup = meta.grounding_supports[i]
+            out.push_str("{\"segment\":{\"start_index\":")
+            push_opt_i64_json(mut out, sup.segment.start_index)
+            out.push_str(",\"end_index\":")
+            push_opt_i64_json(mut out, sup.segment.end_index)
+            out.push_str(",\"text\":")
+            gemini_core.push_json_str(mut out, sup.segment.text)
+            out.push_str("},\"grounding_chunk_indices\":[")
+            let j: u64 = 0u64
+            while j < sup.grounding_chunk_indices.len() {
+                if j > 0u64 { out.push_str(",") }
+                out.push_str("${sup.grounding_chunk_indices[j]}")
+                j = j + 1u64
+            }
+            out.push_str("]}")
+            i = i + 1u64
+        }
+        out.push_str("]")
+        wrote_any = true
+    }
+    if meta.google_maps_widget_context_token is .Some(tok) {
+        if wrote_any { out.push_str(",") }
+        out.push_str("\"google_maps_widget_context_token\":")
+        gemini_core.push_json_str(mut out, tok)
+    }
+    out.push_str("}")
+}
+
+/// Format a MapsQueryResult as pretty-printed JSON matching the CLI schema.
+pub fn format_result_json(result: MapsQueryResult, include_grounding: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"response_text\":")
+    gemini_core.push_json_str(mut out, result.response_text)
+    if include_grounding {
+        if result.grounding_metadata is .Some(meta) {
+            let has_data = !meta.grounding_chunks.is_empty()
+                || !meta.grounding_supports.is_empty()
+                || !(meta.google_maps_widget_context_token is .None)
+            if has_data {
+                out.push_str(",\"grounding_metadata\":")
+                push_grounding_json(mut out, meta)
+            }
+        }
+    }
+    out.push_str("}")
+    let compact = out.to_str() ?? "{}"
+    gemini_core.dump_json_pretty(compact)
+}
+
+/// Format a MapsQueryResult as human-readable Markdown with numbered Google Maps source links.
+pub fn format_result_markdown(result: MapsQueryResult) -> str {
+    let lines: Vec<str> = [result.response_text.clone()]
+    if result.grounding_metadata is .Some(meta) {
+        if !meta.grounding_chunks.is_empty() {
+            lines.push("")
+            lines.push("---")
+            lines.push("")
+            lines.push("## Sources")
+            lines.push("")
+            let i: u64 = 0u64
+            while i < meta.grounding_chunks.len() {
+                let c = meta.grounding_chunks[i]
+                let title = match c.title {
+                    .Some(t) => if t.is_empty() { "Unknown" } else { t.clone() },
+                    .None => "Unknown",
+                }
+                let idx = i + 1u64
+                match c.uri {
+                    .Some(u) => {
+                        if !u.is_empty() {
+                            lines.push("${idx}. [${title}](${u})")
+                        } else {
+                            lines.push("${idx}. ${title}")
+                        }
+                    }
+                    .None => lines.push("${idx}. ${title}"),
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "gemini_file_search_tool_core"
+    version: "1.0.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "gemini_core", caps: [] }
+    ]
+}

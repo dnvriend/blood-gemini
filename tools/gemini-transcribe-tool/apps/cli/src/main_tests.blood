@@ -1,0 +1,186 @@
+/// Offline CLI + http.Client.Stub integration tests for gemini-transcribe-tool.
+namespace gemini_transcribe_tool_cli
+
+priv fn make_test_wav_bytes(seconds: u32) -> Vec<u8> {
+    let data_bytes = 48_000u32 * seconds
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + data_bytes)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(24_000u32)
+    b.push_u32_le(48_000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    let i: u64 = 0u64
+    while i < data_bytes.to_u64() {
+        b.push_byte(0u8)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "cli version, help, guide, completion, and list-languages" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-transcribe-tool version 0.1.0"
+
+        let root_h = dispatch_cli([])?
+        assert root_h.stdout.contains("transcribe")
+        assert root_h.stdout.contains("completion")
+
+        let th = dispatch_cli(["transcribe", "--help"])?
+        assert th.stdout.contains("--diarization")
+        assert th.stdout.contains("--dry-run")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("gemini-3.5-transcribe")
+
+        let comp_h = dispatch_cli(["completion"])?
+        assert comp_h.stdout.contains("generate")
+
+        let zsh = dispatch_cli(["completion", "generate", "zsh"])?
+        assert zsh.stdout.contains("#compdef gemini-transcribe-tool")
+
+        let langs = dispatch_cli(["list-languages"])?
+        assert langs.stdout.contains("nl-NL")
+        assert langs.stdout.contains("en-US")
+    }
+}
+
+test "cli validation errors return exit code 2 and missing file returns exit code 1" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-transcribe-val")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let wav = std.path.join(tmp.path(), "sample.wav")
+        std.sys.Fs.write(wav, make_test_wav_bytes(2u32))?
+
+        let smart_code: u8 = try {
+            let _ = dispatch_cli(["transcribe", "--mode", "smart", wav.clone()])?
+            0u8
+        } catch {
+            CliError { code, .. } => code
+        }
+        assert smart_code == 2u8
+
+        let missing_code: u8 = try {
+            let _ = dispatch_cli(["transcribe", "/nonexistent/does-not-exist.wav"])?
+            0u8
+        } catch {
+            CliError { code, .. } => code
+        }
+        assert missing_code == 1u8
+    }
+}
+
+test "cli dry-run probes real wav duration in text and json" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-transcribe-dry")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let wav = std.path.join(tmp.path(), "two_sec.wav")
+        std.sys.Fs.write(wav, make_test_wav_bytes(2u32))?
+
+        let dry = dispatch_cli(["transcribe", "--dry-run", wav.clone()])?
+        assert dry.stderr.contains("duration : 00:02")
+        assert dry.stderr.contains("chunks   : 1 of max 28 min")
+        assert dry.stderr.contains("(audio input only)")
+
+        let dry_json = dispatch_cli(["transcribe", "--dry-run", "--json", wav.clone()])?
+        assert dry_json.stdout.contains("\"dry_run\": true")
+        assert dry_json.stdout.contains("\"chunks\": 1")
+    }
+}
+
+test "cli stubbed transcribe end-to-end upload, interaction, formats, and output file" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-transcribe-e2e")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let wav = std.path.join(tmp.path(), "hello.wav")
+        std.sys.Fs.write(wav, make_test_wav_bytes(2u32))?
+
+        // 1. Stub resumable upload start -> returns x-goog-upload-url header
+        let start_headers = http.ClientHeaders.new()
+        start_headers.append("x-goog-upload-url", "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=stub123")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Target { target: "/upload/v1beta/files" },
+            reply: .Ok { status: 200u16, headers: start_headers, body: [] },
+        })
+
+        // 2. Stub upload finalize -> returns ACTIVE file URI
+        let finalize_body = r#"{"file":{"name":"files/stub123","uri":"https://generativelanguage.googleapis.com/v1beta/files/stub123","mimeType":"audio/wav","state":"ACTIVE"}}"#
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Target { target: "/upload/v1beta/files?upload_id=stub123" },
+            reply: .Ok {
+                status: 200u16,
+                body: std.bytes.of_str(finalize_body),
+            },
+        })
+
+        // 3. Stub Interactions API transcription response
+        let inter_body = r#"{"steps":[{"type":"model_output","content":[{"type":"text","text":"Testing one two three","annotations":[{"type":"word_info","text":"Testing","start_offset":"0.100s","end_offset":"0.500s","speaker":"spk:0"},{"type":"word_info","text":"one","start_offset":"0.600s","end_offset":"0.900s","speaker":"spk:0"},{"type":"word_info","text":"two","start_offset":"1.000s","end_offset":"1.300s","speaker":"spk:1"},{"type":"word_info","text":"three","start_offset":"1.400s","end_offset":"1.800s","speaker":"spk:1"}]}]}],"usage":{"total_input_tokens":50,"total_output_tokens":12}}"#
+        http.ClientStubCtrl.on_post("/v1beta/interactions", 200u16, inter_body)
+
+        // Text + timestamps + diarization
+        let res = dispatch_cli(["-v", "transcribe", "--timestamps", "--api-key", "test-key", wav.clone()])?
+        assert res.stdout.contains("[spk:0] (00:00) Testing one")
+        assert res.stdout.contains("[spk:1] (00:01) two three")
+        assert res.stderr.contains("cost (reported): 50 audio tok")
+
+        // SRT written to file
+        let srt_out = std.path.join(tmp.path(), "out.srt")
+        let res_srt = dispatch_cli(["transcribe", "--timestamps", "-f", "srt", "-o", srt_out.clone(), "--api-key", "test-key", wav.clone()])?
+        assert res_srt.stdout.is_empty()
+        let saved_srt = std.sys.Fs.read_text(srt_out)?
+        assert saved_srt.contains("00:00:00,100 --> 00:00:00,900")
+        assert saved_srt.contains("[spk:1] two three")
+
+        // VTT & Markdown & JSON
+        let res_vtt = dispatch_cli(["transcribe", "--timestamps", "-f", "vtt", "--api-key", "test-key", wav.clone()])?
+        assert res_vtt.stdout.starts_with("WEBVTT")
+        assert res_vtt.stdout.contains("<v spk:0>Testing one")
+
+        let res_md = dispatch_cli(["transcribe", "--timestamps", "-f", "markdown", "--api-key", "test-key", wav.clone()])?
+        assert res_md.stdout.contains("**spk:0** *(00:00)*: Testing one")
+
+        let res_json = dispatch_cli(["transcribe", "--timestamps", "-f", "json", "--api-key", "test-key", wav.clone()])?
+        assert res_json.stdout.contains("\"text\": \"Testing one two three\"")
+        assert res_json.stdout.contains("\"speaker\": \"spk:1\"")
+    }
+}
+
+test "wait_file_active returns immediately on ACTIVE and polls on PROCESSING" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let cfg = transcribe_client_config()
+        let active_in = gemini_client.UploadedFile {
+            name: "files/ready1",
+            uri: "https://generativelanguage.googleapis.com/v1beta/files/ready1",
+            mime_type: "audio/wav",
+            state: "ACTIVE",
+        }
+        let active_out = wait_file_active(cfg, "test-key", move active_in)?
+        assert active_out.state == "ACTIVE"
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let polled_body = r#"{"name":"files/proc1","uri":"https://generativelanguage.googleapis.com/v1beta/files/proc1","mimeType":"audio/wav","state":"ACTIVE"}"#
+        http.ClientStubCtrl.on_get("/v1beta/files/proc1", 200u16, polled_body)
+        let proc_in = gemini_client.UploadedFile {
+            name: "files/proc1",
+            uri: "https://generativelanguage.googleapis.com/v1beta/files/proc1",
+            mime_type: "audio/wav",
+            state: "PROCESSING",
+        }
+        let proc_out = wait_file_active(cfg, "test-key", move proc_in)?
+        assert proc_out.state == "ACTIVE"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

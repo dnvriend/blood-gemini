@@ -1,0 +1,539 @@
+/// Primary CLI commands: generate, edit, chat, promptgen, list-models, list-aspect-ratios, info, completion.
+namespace gemini_nano_banana_tool_cli
+
+pub struct GenFlags {
+    pub positionals: Vec<str> = []
+    pub output: str = ""
+    pub input_image: str = ""
+    pub images: Vec<str> = []
+    pub prompt_file: Option<str> = .None
+    pub description_opt: Option<str> = .None
+    pub session_file: Option<str> = .None
+    pub use_stdin: bool = false
+    pub aspect_ratio: str = gemini_nano_banana_tool_core.DEFAULT_ASPECT_RATIO
+    pub model: Option<str> = .None
+    pub resolution: Option<str> = .None
+    pub thinking_level: Option<str> = .None
+    pub include_thoughts: bool = false
+    pub search: bool = false
+    pub image_search: bool = false
+    pub promptgen: bool = false
+    pub promptgen_template: Option<str> = .None
+    pub template: Option<str> = .None
+    pub category: Option<str> = .None
+    pub style: Option<str> = .None
+    pub show_analysis: bool = false
+    pub list_templates: bool = false
+    pub jpeg_quality: u32 = 92u32
+    pub api_key: Option<str> = .None
+    pub use_vertex: bool = false
+    pub project: Option<str> = .None
+    pub location: Option<str> = .None
+    pub verbose: u64 = 0u64
+    pub json_output: bool = false
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+priv fn apply_gen_bool_flag(raw: str, is_promptgen: bool, mut f: GenFlags) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--stdin" || (!is_promptgen && raw == "-s") { f.use_stdin = true; return true }
+    if raw == "--search" { f.search = true; return true }
+    if raw == "--image-search" { f.image_search = true; return true }
+    if raw == "--include-thoughts" { f.include_thoughts = true; return true }
+    if raw == "--promptgen" { f.promptgen = true; return true }
+    if raw == "--show-analysis" { f.show_analysis = true; return true }
+    if raw == "--list-templates" { f.list_templates = true; return true }
+    if raw == "--use-vertex" { f.use_vertex = true; return true }
+    if raw == "--json" { f.json_output = true; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    if raw == "--verbose" { f.verbose = f.verbose + 1u64; return true }
+    let vc = count_verbose_short(raw)
+    if vc > 0u64 { f.verbose = f.verbose + vc; return true }
+    false
+}
+
+priv fn apply_gen_media_flag(
+    flag: str,
+    args: [str],
+    mut i: u64,
+    iv: Option<str>,
+    is_edit: bool,
+    mut f: GenFlags,
+) -> bool fails { CliError } {
+    if flag == "-o" || flag == "--output" || flag == "--output-dir" {
+        f.output = take_val(args, mut i, flag, iv)?; return true
+    }
+    if flag == "-i" || flag == "--image" || flag == "--input" {
+        let v = take_val(args, mut i, flag, iv)?
+        if is_edit { f.input_image = v } else { f.images.push(v) }
+        return true
+    }
+    if flag == "-f" || flag == "--prompt-file" {
+        f.prompt_file = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "-a" || flag == "--aspect-ratio" {
+        f.aspect_ratio = take_val(args, mut i, flag, iv)?; return true
+    }
+    if flag == "-m" || flag == "--model" {
+        f.model = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "-r" || flag == "--resolution" {
+        f.resolution = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "--thinking-level" {
+        f.thinking_level = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "--session" {
+        f.session_file = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    false
+}
+
+priv fn apply_gen_extra_flag(
+    flag: str,
+    args: [str],
+    mut i: u64,
+    iv: Option<str>,
+    is_promptgen: bool,
+    mut f: GenFlags,
+) -> bool fails { CliError } {
+    if flag == "-d" || flag == "--description" {
+        f.description_opt = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "--promptgen-template" {
+        f.promptgen_template = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "-t" || flag == "--template" {
+        f.template = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "-c" || flag == "--category" {
+        f.category = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "--style" || (is_promptgen && flag == "-s") {
+        f.style = Option.Some(take_val(args, mut i, flag, iv)?); return true
+    }
+    if flag == "--quality" {
+        let qv = take_val(args, mut i, flag, iv)?
+        let q = std.num.parse_u64(qv) catch { _ => fail usage_err("Invalid --quality '${qv}' (expected 1-100)") }
+        if q < 1u64 || q > 100u64 { fail usage_err("Invalid --quality '${qv}' (expected 1-100)") }
+        f.jpeg_quality = q.to_u32(); return true
+    }
+    if flag == "--format" {
+        let fmt = take_val(args, mut i, flag, iv)?
+        if fmt == "json" { f.json_output = true }
+        else if fmt != "text" { fail usage_err("Unsupported --format '${fmt}'") }
+        return true
+    }
+    if flag == "--api-key" { f.api_key = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "--project" { f.project = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "--location" { f.location = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    false
+}
+
+priv fn parse_gen_flags(args: [str], is_edit: bool, is_promptgen: bool) -> GenFlags fails { CliError } {
+    let f = GenFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if apply_gen_bool_flag(raw, is_promptgen, mut f) { i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if apply_gen_media_flag(flag, args, mut i, iv, is_edit, mut f)? { i = i + 1u64; continue }
+        if apply_gen_extra_flag(flag, args, mut i, iv, is_promptgen, mut f)? { i = i + 1u64; continue }
+        if raw.starts_with("-") && raw != "-" {
+            fail usage_err("Unknown option: ${raw}")
+        }
+        f.positionals.push(raw.clone())
+        i = i + 1u64
+    }
+    f
+}
+
+priv struct ValidatedImageReq {
+    pub prompt: str
+    pub model: str
+    pub thinking: Option<str>
+}
+
+priv fn validate_image_cmd_inputs(f: GenFlags) -> ValidatedImageReq needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let pos_prompt: Option<str> = if f.positionals.is_empty() { Option.None } else { Option.Some(f.positionals[0u64].clone()) }
+    let prompt_text = load_prompt_text(pos_prompt, f.prompt_file, f.use_stdin)?
+    let raw_model = match f.model { .Some(m) => m.clone(), .None => gemini_nano_banana_tool_core.DEFAULT_MODEL }
+    let model = gemini_nano_banana_tool_core.resolve_model(raw_model) catch { e => fail cli_err(e.message) }
+    gemini_nano_banana_tool_core.validate_aspect_ratio(f.aspect_ratio, Option.Some(model.clone())) catch { e => fail cli_err(e.message) }
+    gemini_nano_banana_tool_core.validate_resolution(f.resolution, model) catch { e => fail cli_err(e.message) }
+    let thinking = gemini_nano_banana_tool_core.validate_thinking_level(f.thinking_level) catch { e => fail cli_err(e.message) }
+    ValidatedImageReq { prompt: prompt_text, model: model, thinking: thinking }
+}
+
+priv fn build_gen_payload_from_flags(
+    f: GenFlags,
+    prompt: str,
+    model: str,
+    thinking: Option<str>,
+    ref_parts: Vec<gemini_nano_banana_tool_core.InlineImagePart>,
+    prompt_first: bool,
+) -> (str, Vec<str>) {
+    gemini_nano_banana_tool_core.build_generate_payload(gemini_nano_banana_tool_core.GeneratePayloadInput {
+        prompt: prompt.clone(),
+        model: model.clone(),
+        aspect_ratio: f.aspect_ratio.clone(),
+        resolution: f.resolution.clone(),
+        thinking_level: thinking.clone(),
+        include_thoughts: f.include_thoughts,
+        use_search: f.search && !prompt_first,
+        use_image_search: f.image_search && !prompt_first,
+        ref_images: ref_parts.clone(),
+        prompt_first: prompt_first,
+    })
+}
+
+pub fn run_promptgen_api(
+    api_key: str,
+    description: str,
+    template: Option<str>,
+    category: Option<str>,
+    style: Option<str>,
+    model: str,
+) -> gemini_nano_banana_tool_core.PromptgenResult needs { http.Client } fails { CliError } {
+    let (payload, detected) = gemini_nano_banana_tool_core.build_promptgen_payload(description, template, category, style) catch {
+        e => fail cli_err(e.message)
+    }
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), api_key, model, payload) catch {
+        e => fail cli_err("Prompt generation failed: ${e.message}")
+    }
+    let eff_cat: Option<str> = match detected { .Some(c) => Option.Some(c), .None => category.clone() }
+    gemini_nano_banana_tool_core.extract_promptgen_response(resp, description, template, eff_cat, style, model) catch {
+        e => fail cli_err(e.message)
+    }
+}
+
+priv fn save_generated_and_meta(
+    raw_bytes: [u8],
+    f: GenFlags,
+    model: str,
+) -> (ImageResultMeta, str) needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let out_path = expand_home(f.output)
+    let saved_fmt = save_image_file(raw_bytes, out_path, f.jpeg_quality)?
+    let res_q = match f.resolution { .Some(r) => r.clone(), .None => gemini_nano_banana_tool_core.DEFAULT_RESOLUTION }
+    let meta = ImageResultMeta {
+        output_path: out_path,
+        model: model.clone(),
+        aspect_ratio: f.aspect_ratio.clone(),
+        resolution_quality: res_q,
+    }
+    (meta, saved_fmt)
+}
+
+pub fn execute_generate(f: GenFlags) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if f.output.is_empty() {
+        fail usage_err("Missing required option: -o / --output <file>")
+    }
+    if f.promptgen_template.is_some() && !f.promptgen {
+        fail cli_err("--promptgen-template requires --promptgen flag")
+    }
+    let req = validate_image_cmd_inputs(f)?
+    let ref_parts = load_reference_images(f.images, req.model)?
+
+    if f.dry_run {
+        let (payload, warnings) = build_gen_payload_from_flags(f, req.prompt, req.model, req.thinking, ref_parts, false)
+        return CmdOutcome {
+            stdout: gemini_core.dump_json_pretty(payload),
+            stderr: collect_warnings(warnings, f.verbose, ["Dry run: no API call made (model=${req.model})"]),
+        }
+    }
+
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let pg_res: Option<gemini_nano_banana_tool_core.PromptgenResult> = Option.None
+    let active_prompt = req.prompt.clone()
+    if f.promptgen {
+        let pg = run_promptgen_api(key, req.prompt, f.promptgen_template, Option.None, Option.None, gemini_nano_banana_tool_core.DEFAULT_PROMPTGEN_MODEL)?
+        active_prompt = pg.prompt.clone()
+        pg_res = Option.Some(pg)
+    }
+
+    let (payload, warnings) = build_gen_payload_from_flags(f, active_prompt, req.model, req.thinking, ref_parts, false)
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), key, req.model, payload) catch {
+        e => fail cli_err("Image generation failed: ${e.message}")
+    }
+    let ext = gemini_nano_banana_tool_core.extract_generate_response(resp, req.model, f.search || f.image_search) catch {
+        e => fail cli_err(e.message)
+    }
+    let (meta, saved_fmt) = save_generated_and_meta(ext.image_bytes, f, req.model)?
+    let saved_path = meta.output_path.clone()
+    let json_out = format_generate_result_json(meta, f.images.len(), ext, pg_res, req.prompt)
+    let stderr_s = collect_warnings(warnings, f.verbose, ["Image saved to ${saved_path} (${saved_fmt})", "Tokens used: ${ext.token_count}"])
+    CmdOutcome { stdout: json_out, stderr: stderr_s }
+}
+
+pub fn execute_edit(f: GenFlags) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if f.input_image.is_empty() {
+        fail usage_err("Missing required option: -i / --input <image>")
+    }
+    if f.output.is_empty() {
+        fail usage_err("Missing required option: -o / --output <file>")
+    }
+    let req = validate_image_cmd_inputs(f)?
+    let in_part = load_inline_image(f.input_image)?
+    let (payload, warnings) = build_gen_payload_from_flags(f, req.prompt, req.model, req.thinking, [in_part], true)
+    if f.dry_run {
+        return CmdOutcome {
+            stdout: gemini_core.dump_json_pretty(payload),
+            stderr: collect_warnings(warnings, f.verbose, ["Dry run: no API call made (model=${req.model})"]),
+        }
+    }
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), key, req.model, payload) catch {
+        e => fail cli_err("Image editing failed: ${e.message}")
+    }
+    let ext = gemini_nano_banana_tool_core.extract_generate_response(resp, req.model, false) catch {
+        e => fail cli_err(e.message)
+    }
+    let (meta, saved_fmt) = save_generated_and_meta(ext.image_bytes, f, req.model)?
+    let saved_path = meta.output_path.clone()
+    let json_out = format_edit_result_json(meta, f.input_image, ext)
+    let stderr_s = collect_warnings(warnings, f.verbose, ["Edited image saved to ${saved_path} (${saved_fmt})"])
+    CmdOutcome { stdout: json_out, stderr: stderr_s }
+}
+
+pub fn cmd_generate(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_gen_flags(args, false, false)?
+    if f.show_help { return CmdOutcome { stdout: root_help_text().trim_end() } }
+    execute_generate(f)?
+}
+
+pub fn cmd_edit(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_gen_flags(args, true, false)?
+    if f.show_help { return CmdOutcome { stdout: root_help_text().trim_end() } }
+    execute_edit(f)?
+}
+
+priv fn load_chat_session_and_prev_img(
+    session_file: Option<str>,
+) -> (gemini_nano_banana_tool_core.ChatSession, Option<gemini_nano_banana_tool_core.InlineImagePart>) needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let session = gemini_nano_banana_tool_core.ChatSession {}
+    if session_file is .Some(sp) {
+        let exp = expand_home(sp)
+        let exists = std.sys.Fs.exists(exp) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let raw_sess = read_text_file(exp, "Session file")?
+            session = gemini_nano_banana_tool_core.parse_chat_session(raw_sess) catch {
+                e => fail cli_err("Invalid session file ${sp}: ${e.message}")
+            }
+        }
+    }
+    let prev_img: Option<gemini_nano_banana_tool_core.InlineImagePart> = if !session.turns.is_empty() {
+        let last_p = session.turns[session.turns.len() - 1u64].output_path
+        let exists = std.sys.Fs.exists(last_p) catch { std.sys.IoError { .. } => false }
+        if exists { Option.Some(load_inline_image(last_p)?) } else { Option.None }
+    } else {
+        Option.None
+    }
+    (session, prev_img)
+}
+
+priv fn persist_chat_session(session_file: Option<str>, session: gemini_nano_banana_tool_core.ChatSession) needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if session_file is .Some(sp) {
+        let exp = expand_home(sp)
+        ensure_parent_dir(exp)?
+        let sess_json = gemini_nano_banana_tool_core.serialize_chat_session(session)
+        std.sys.Fs.write(exp, std.bytes.of_str(sess_json)) catch {
+            std.sys.IoError { .. } => fail cli_err("Failed to save session file: ${exp}")
+        }
+    }
+}
+
+pub fn cmd_chat(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_gen_flags(args, false, false)?
+    if f.show_help { return CmdOutcome { stdout: root_help_text().trim_end() } }
+    let req = validate_image_cmd_inputs(f)?
+    let (session, prev_img) = load_chat_session_and_prev_img(f.session_file)?
+    let turn_num = session.turns.len() + 1u64
+    let (payload, warnings) = gemini_nano_banana_tool_core.build_chat_payload(
+        session.turns,
+        prev_img,
+        gemini_nano_banana_tool_core.ChatPayloadInput {
+            prompt: req.prompt.clone(),
+            model: req.model.clone(),
+            aspect_ratio: f.aspect_ratio.clone(),
+            resolution: f.resolution.clone(),
+            thinking_level: req.thinking,
+            include_thoughts: f.include_thoughts,
+            use_search: f.search,
+        },
+    )
+    if f.dry_run {
+        return CmdOutcome {
+            stdout: gemini_core.dump_json_pretty(payload),
+            stderr: collect_warnings(warnings, f.verbose, ["Dry run: chat turn ${turn_num}"]),
+        }
+    }
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), key, req.model, payload) catch {
+        e => fail cli_err("Chat failed: ${e.message}")
+    }
+    let ext = gemini_nano_banana_tool_core.extract_generate_response(resp, req.model, f.search) catch {
+        e => fail cli_err(e.message)
+    }
+    let out_dir = if f.output.is_empty() { "." } else { expand_home(f.output) }
+    let out_path = std.path.join(out_dir, "turn_${turn_num}.png")
+    let _ = save_image_file(ext.image_bytes, out_path, f.jpeg_quality)?
+    let ts = std.text.show(std.sys.Clock.now() / 1_000_000_000u64)
+    session.turns.push(gemini_nano_banana_tool_core.ChatTurn {
+        turn: turn_num,
+        prompt: req.prompt,
+        output_path: out_path.clone(),
+        response_text: ext.response_text.clone(),
+        thought_signature: ext.thought_signature.clone(),
+        timestamp: ts,
+    })
+    session.model = Option.Some(req.model.clone())
+    session.aspect_ratio = Option.Some(f.aspect_ratio.clone())
+    persist_chat_session(f.session_file, session)?
+
+    let res_q = match f.resolution { .Some(r) => r.clone(), .None => "1K" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"output_path\":")
+    gemini_core.push_json_str(mut b, out_path)
+    b.push_str(",\"model\":")
+    gemini_core.push_json_str(mut b, req.model)
+    b.push_str(",\"aspect_ratio\":")
+    gemini_core.push_json_str(mut b, f.aspect_ratio)
+    b.push_str(",\"resolution\":")
+    gemini_core.push_json_str(mut b, res_q)
+    b.push_str(",\"turn_number\":${turn_num},\"response_text\":")
+    gemini_nano_banana_tool_core.push_opt_str_json(mut b, ext.response_text)
+    b.push_str(",\"session_file\":")
+    gemini_nano_banana_tool_core.push_opt_str_json(mut b, f.session_file)
+    b.push_str("}")
+    CmdOutcome {
+        stdout: gemini_core.dump_json_pretty(b.to_str() ?? "{}"),
+        stderr: collect_warnings(warnings, f.verbose, ["Chat turn ${turn_num} saved to ${out_path}"]),
+    }
+}
+
+priv fn resolve_promptgen_desc(f: GenFlags) -> str needs { std.sys.Stdio } fails { CliError } {
+    let pos_desc: Option<str> = if f.positionals.is_empty() { Option.None } else { Option.Some(f.positionals[0u64].clone()) }
+    let direct: Option<str> = match pos_desc { .Some(d) => Option.Some(d), .None => f.description_opt.clone() }
+    if f.use_stdin {
+        if direct.is_some() { fail cli_err("Cannot use both --stdin and description argument") }
+        return read_all_stdin()?
+    }
+    match direct {
+        .Some(d) => {
+            let t = d.trim()
+            if t.is_empty() { fail cli_err("Description cannot be empty") }
+            t
+        }
+        .None => fail cli_err("No description provided. Use description argument, --description, or --stdin"),
+    }
+}
+
+pub fn cmd_promptgen(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_gen_flags(args, false, true)?
+    if f.show_help { return CmdOutcome { stdout: root_help_text().trim_end() } }
+    if f.list_templates {
+        let out = if f.json_output {
+            gemini_nano_banana_tool_core.format_templates_json()
+        } else {
+            gemini_nano_banana_tool_core.format_templates_text().trim_end()
+        }
+        return CmdOutcome { stdout: out }
+    }
+    let desc = resolve_promptgen_desc(f)?
+    let model = match f.model { .Some(m) => m.clone(), .None => gemini_nano_banana_tool_core.DEFAULT_PROMPTGEN_MODEL }
+    if f.dry_run {
+        let (payload, _) = gemini_nano_banana_tool_core.build_promptgen_payload(desc, f.template, f.category, f.style) catch {
+            e => fail cli_err(e.message)
+        }
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let res = run_promptgen_api(key, desc, f.template, f.category, f.style, model)?
+    let formatted = if f.json_output {
+        gemini_nano_banana_tool_core.format_promptgen_json(res)
+    } else if f.show_analysis {
+        gemini_nano_banana_tool_core.format_promptgen_analysis(res).trim_end()
+    } else {
+        res.prompt.clone()
+    }
+    if !f.output.is_empty() {
+        let out_p = expand_home(f.output)
+        ensure_parent_dir(out_p)?
+        let with_nl = if formatted.ends_with("\n") { formatted.clone() } else { "${formatted}\n" }
+        std.sys.Fs.write(out_p, std.bytes.of_str(with_nl)) catch {
+            std.sys.IoError { .. } => fail cli_err("Failed to write prompt to ${out_p}")
+        }
+        return CmdOutcome { stderr: "Prompt saved to: ${out_p}" }
+    }
+    CmdOutcome { stdout: formatted }
+}
+
+pub fn cmd_list_models(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_nano_banana_tool_core.format_models_json() }
+    }
+    CmdOutcome { stdout: gemini_nano_banana_tool_core.format_models_text().trim_end() }
+}
+
+pub fn cmd_list_aspect_ratios(args: [str]) -> CmdOutcome fails { CliError } {
+    let model_opt: Option<str> = Option.None
+    let json_out = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { return CmdOutcome { stdout: root_help_text().trim_end() } }
+        if raw == "--json" { json_out = true; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if flag == "-m" || flag == "--model" {
+            model_opt = Option.Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--format" {
+            let v = take_val(args, mut i, flag, iv)?
+            if v == "json" { json_out = true }
+        } else if raw.starts_with("-") {
+            fail usage_err("Unknown option: ${raw}")
+        }
+        i = i + 1u64
+    }
+    let out = if json_out {
+        gemini_nano_banana_tool_core.format_aspect_ratios_json(model_opt) catch { e => fail cli_err(e.message) }
+    } else {
+        (gemini_nano_banana_tool_core.format_aspect_ratios_text(model_opt) catch { e => fail cli_err(e.message) }).trim_end()
+    }
+    CmdOutcome { stdout: out }
+}
+
+pub fn cmd_info(args: [str]) -> CmdOutcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let json_out = has_json_flag(args)
+    let path = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return CmdOutcome { stdout: root_help_text().trim_end() } }
+        if a == "--json" { i = i + 1u64; continue }
+        if a == "--format" { i = i + 2u64; continue }
+        if !a.starts_with("-") && path.is_empty() { path = a.clone() }
+        i = i + 1u64
+    }
+    if path.is_empty() {
+        fail usage_err("Usage: gemini-nano-banana-tool info <image-file> [--json]")
+    }
+    let exp = expand_home(path)
+    let raw = std.sys.Fs.read(exp) catch {
+        std.sys.IoError { .. } => fail cli_err("Image file not found or unreadable: ${exp}")
+    }
+    let info = gemini_nano_banana_tool_core.inspect_image_bytes(raw) catch { e => fail cli_err(e.message) }
+    let out = if json_out {
+        gemini_nano_banana_tool_core.format_image_info_json(exp, info)
+    } else {
+        gemini_nano_banana_tool_core.format_image_info_text(exp, info)
+    }
+    CmdOutcome { stdout: out }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() {
+        fail usage_err("Usage: gemini-nano-banana-tool completion <bash|zsh|fish>")
+    }
+    CmdOutcome { stdout: completion_script(args[0u64])?.trim_end() }
+}

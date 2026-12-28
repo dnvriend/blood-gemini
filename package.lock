@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "csv"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:559662065be04fd56d916ddb8290bda9bd4820d7a2da4c6f4e2ba7c35fb49d65"
+      path: "pkg/csv"
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -29,6 +38,35 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:8a1f379c2dc5c104a848d3054e63718cef44a8c8c8ce68e5d31af107378d34e9"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "mcp"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:fc0184269932510c3bcc1390b220882013fa44b8be52c8e8be857caf3225aa56"
+      path: "pkg/mcp"
+      deps: ["jsonrpc"]
+    }
+    LockedDep {
+      name: "mcp.stdio"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:e03e3957d1f64f6bdb9a604d6ff3e2c64c0600315cf6bbc9fb572abe7d4d090a"
+      path: "pkg/mcp/stdio"
+      deps: ["mcp"]
+      caps: [.Stdio]
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -55,6 +93,15 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "yaml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:bf2e365b7014d1bb30ebf3a728afa3737206ed4d2d28fd77a3675099433cc750"
+      path: "pkg/yaml"
     }
   ]
 }

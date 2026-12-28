@@ -1,0 +1,251 @@
+/// Filesystem helpers: local policy discovery, glob expansion, and stdin reading.
+namespace gemini_decision_tool_cli
+
+pub fn read_text_or_err(path: str, label: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ApiError { message: "failed to read ${label} '${path}'" }
+        std.Malformed { .. } => fail ApiError { message: "${label} '${path}' is not valid UTF-8" }
+    }
+}
+
+pub fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind == .File { return true }
+    if st.kind == .Symlink {
+        // Distinguish symlink-to-file from symlink-to-dir via list check.
+        let _ = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return true }
+        return false
+    }
+    false
+}
+
+pub fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind == .Dir { return true }
+    if st.kind == .Symlink {
+        let _ = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    false
+}
+
+pub fn policy_search_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = [".decisions"]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            dirs.push("${home}/.config/gemini-decision-tool/policies")
+        }
+    }
+    dirs
+}
+
+pub fn list_available_policies() -> Vec<gemini_decision_tool_core.PolicySummary> needs { std.sys.Env, std.sys.Fs } {
+    let map = Map.new<str, gemini_decision_tool_core.PolicySummary>()
+    let builtins = gemini_decision_tool_core.builtin_policy_summaries()
+    let bi: u64 = 0u64
+    while bi < builtins.len() {
+        let b = builtins[bi]
+        map.insert(b.name.clone(), gemini_decision_tool_core.PolicySummary {
+            name: b.name.clone(),
+            source: b.source.clone(),
+            description: b.description.clone(),
+        })
+        bi = bi + 1u64
+    }
+    let dirs = policy_search_dirs()
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        let dir = dirs[di]
+        if path_is_dir(dir) {
+            let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let ent = entries[ei]
+                if ent.name.ends_with(".json") {
+                    let full = std.path.join(dir, ent.name)
+                    let text_opt: Option<str> = try {
+                        Option.Some(std.sys.Fs.read_text(full)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None
+                        std.Malformed { .. } => Option.None
+                    }
+                    if text_opt is .Some(text) {
+                        let parsed_ok: Option<gemini_decision_tool_core.PolicySummary> = try {
+                            let v = std.json.Value.parse(text)?
+                            if v.is_object() {
+                                let desc = match v.get_view("description") {
+                                    .Some(dv) => dv.as_str() ?? "",
+                                    .None => "",
+                                }
+                                let stem = ent.name[0u64..(ent.name.len() - 5u64)].clone()
+                                Option.Some(gemini_decision_tool_core.PolicySummary {
+                                    name: stem,
+                                    source: full,
+                                    description: desc,
+                                })
+                            } else {
+                                Option.None
+                            }
+                        } catch { std.json.Bad { .. } => Option.None }
+                        if parsed_ok is .Some(ps) {
+                            map.insert(ps.name.clone(), ps)
+                        }
+                    }
+                }
+                ei = ei + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    let keys: Vec<str> = []
+    let kv = map.keys_view()
+    let ki: u64 = 0u64
+    while ki < kv.len() {
+        keys.push(kv[ki].clone())
+        ki = ki + 1u64
+    }
+    keys.sort()
+    let out: Vec<gemini_decision_tool_core.PolicySummary> = []
+    let oi: u64 = 0u64
+    while oi < keys.len() {
+        if map.lookup(keys[oi]) is .Some(ps) {
+            out.push(ps)
+        }
+        oi = oi + 1u64
+    }
+    out
+}
+
+pub fn load_policy(name_or_path: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { ApiError } {
+    if path_is_file(name_or_path) {
+        let text = read_text_or_err(name_or_path, "policy")?
+        return gemini_decision_tool_core.parse_policy_json(text, name_or_path) catch {
+            e => fail ApiError { message: e.message }
+        }
+    }
+    let dirs = policy_search_dirs()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let cand = std.path.join(dirs[i], "${name_or_path}.json")
+        if path_is_file(cand) {
+            let text = read_text_or_err(cand, "policy")?
+            return gemini_decision_tool_core.parse_policy_json(text, cand) catch {
+                e => fail ApiError { message: e.message }
+            }
+        }
+        i = i + 1u64
+    }
+    if gemini_decision_tool_core.builtin_policy_json(name_or_path) is .Some(raw) {
+        return gemini_decision_tool_core.parse_policy_json(raw, name_or_path) catch {
+            e => fail ApiError { message: e.message }
+        }
+    }
+    let avail = std.text.join(gemini_decision_tool_core.builtin_policy_names(), ", ")
+    fail ApiError { message: "policy '${name_or_path}' not found (not a file and not in built-ins: ${avail})" }
+}
+
+priv fn collect_files_recursive(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return () }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let ent = entries[i]
+        let rel = if prefix == "." || prefix.is_empty() { ent.name.clone() } else { "${prefix}/${ent.name}" }
+        let full = if dir == "." { ent.name.clone() } else { std.path.join(dir, ent.name) }
+        if ent.kind == .Dir {
+            collect_files_recursive(full, rel, mut out)
+        } else if ent.kind == .File || path_is_file(full) {
+            out.push(rel)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn expand_one_glob(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let has_wild = pattern.contains("*") || pattern.contains("?")
+    if !has_wild {
+        if path_is_file(pattern) { return [pattern.clone()] }
+        return []
+    }
+    // Split base directory prefix before the first wildcard segment.
+    let star_pos = pattern.find("*") catch { std.NotFound { .. } => pattern.len() }
+    let q_pos = pattern.find("?") catch { std.NotFound { .. } => pattern.len() }
+    let first_w = if star_pos < q_pos { star_pos } else { q_pos }
+    let last_slash: i64 = -1
+    let i: u64 = 0u64
+    while i < first_w {
+        if pattern.byte(i) == 47u8 { last_slash = i.to_i64() }
+        i = i + 1u64
+    }
+    let base_dir = if last_slash < 0 { "." }
+        else if last_slash == 0 { "/" }
+        else { pattern[0u64..last_slash.to_u64()].clone() }
+    let recursive = pattern.contains("**")
+    let candidates: Vec<str> = []
+    if recursive {
+        let prefix = if base_dir == "." { "" } else { base_dir.clone() }
+        collect_files_recursive(base_dir, prefix, mut candidates)
+    } else {
+        let entries = std.sys.Fs.list(base_dir) catch { std.sys.IoError { .. } => [] }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let ent = entries[ei]
+            let rel = if base_dir == "." { ent.name.clone() } else { "${base_dir}/${ent.name}" }
+            if path_is_file(rel) {
+                candidates.push(rel)
+            }
+            ei = ei + 1u64
+        }
+    }
+    let matched: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if gemini_decision_tool_core.glob_match(pattern, candidates[ci]) {
+            matched.push(candidates[ci].clone())
+        }
+        ci = ci + 1u64
+    }
+    matched.sort()
+    matched
+}
+
+pub fn expand_target_paths(targets: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let matches = expand_one_glob(targets[i])
+        let mi: u64 = 0u64
+        while mi < matches.len() {
+            let p = matches[mi]
+            if !seen.contains(p) {
+                let _ = seen.insert(p.clone())
+                out.push(p.clone())
+            }
+            mi = mi + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn read_all_stdin() -> str needs { std.sys.Stdio } fails { ApiError } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            e => fail ApiError { message: "failed to read stdin: ${e}" }
+        }
+        if n == 0u64 { break }
+    }
+    buf.to_str() catch {
+        _ => fail ApiError { message: "stdin is not valid UTF-8" }
+    }
+}
+
+priv fn maybe_read_stdin(force_stdin: bool, has_other_inputs: bool) -> Option<str> needs { std.sys.Stdio } fails { ApiError } {
+    if force_stdin || (!has_other_inputs && !std.sys.Stdio.is_tty(0i32)) {
+        return .Some(read_all_stdin()?)
+    }
+    .None
+}

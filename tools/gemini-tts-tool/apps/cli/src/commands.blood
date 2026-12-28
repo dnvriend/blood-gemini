@@ -1,0 +1,484 @@
+/// CLI commands for gemini-tts-tool: synthesize, render, multi-voice, list-voices, list-models, list-profiles, guide.
+namespace gemini_tts_tool_cli
+
+pub struct CliError {
+    pub message: str
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+pub fn resolve_profiles_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("GEMINI_TTS_PROFILES") is .Some(env_p) {
+        if !env_p.is_empty() { return expand_home(env_p) }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.config/gemini-tts/profiles.yaml"
+}
+
+pub fn load_local_profiles() -> (str, Vec<gemini_tts_tool_core.VoiceProfile>) needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let path = resolve_profiles_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return (path, [])
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to read profiles file: ${path}" }
+        std.Malformed { .. } => fail CliError { message: "Profiles file is not valid UTF-8: ${path}" }
+    }
+    let profs = gemini_tts_tool_core.parse_profiles_yaml(raw) catch {
+        e => fail CliError { message: e.message }
+    }
+    (path, profs)
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail CliError { message: "No input provided via stdin" }
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Failed to read stdin" }
+        }
+        if n == 0u64 { break }
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "Stdin is not valid UTF-8" }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail CliError { message: "Empty input from stdin" }
+    }
+    trimmed
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail CliError { message: "File not found: ${path}" }
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to read file: ${path}" }
+        std.Malformed { .. } => fail CliError { message: "File is not valid UTF-8: ${path}" }
+    }
+}
+
+priv fn save_wav_file(audio_data: [u8], output_path: str, sample_rate: u32) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let wav_bytes = gemini_core.prepare_tts_wav(audio_data, sample_rate) catch {
+        e => fail CliError { message: e.message }
+    }
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(output_path)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail CliError { message: "Failed to create output directory: ${dir}" }
+            }
+        }
+    }
+    let nbytes = wav_bytes.len()
+    std.sys.Fs.write(output_path, wav_bytes) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to write WAV file: ${output_path}" }
+    }
+    nbytes
+}
+
+priv fn validate_wav_path(output: str) fails { CliError } {
+    if output.is_empty() {
+        fail CliError { message: "Missing required option: --output / -o <file.wav>" }
+    }
+    if !gemini_core.ascii_lower(output).ends_with(".wav") {
+        fail CliError {
+            message: "Output file must end with .wav extension (uncompressed PCM WAV only). Got: ${output}",
+        }
+    }
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value" }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+pub struct TtsFlags {
+    pub positionals: Vec<str> = []
+    pub input: Option<str> = .None
+    pub input_file: Option<str> = .None
+    pub use_stdin: bool = false
+    pub output: str = ""
+    pub voice: str = gemini_tts_tool_core.DEFAULT_VOICE
+    pub speaker1_voice: str = "Kore"
+    pub speaker2_voice: str = "Puck"
+    pub profile: str = ""
+    pub model: Option<str> = .None
+    pub style: Option<str> = .None
+    pub sample_rate: u32 = gemini_core.DEFAULT_TTS_SAMPLE_RATE
+    pub api_key: Option<str> = .None
+    pub verbose: bool = false
+    pub json_output: bool = false
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+pub fn parse_tts_flags(args: [str]) -> TtsFlags fails { CliError } {
+    let f = TtsFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { f.show_help = true; i = i + 1u64; continue }
+        if raw == "--stdin" || raw == "-s" { f.use_stdin = true; i = i + 1u64; continue }
+        if raw == "--verbose" || raw == "-V" { f.verbose = true; i = i + 1u64; continue }
+        if raw == "--json" { f.json_output = true; i = i + 1u64; continue }
+        if raw == "--dry-run" { f.dry_run = true; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if flag == "--format" {
+            let v = take_val(args, mut i, flag, iv)?
+            if v == "json" { f.json_output = true }
+            else if v != "text" { fail CliError { message: "Unsupported --format '${v}'" } }
+        } else if flag == "--input" || flag == "-i" {
+            f.input = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--input-file" {
+            f.input_file = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--output" || flag == "-o" {
+            f.output = take_val(args, mut i, flag, iv)?
+        } else if flag == "--voice" {
+            f.voice = take_val(args, mut i, flag, iv)?
+        } else if flag == "--speaker1-voice" {
+            f.speaker1_voice = take_val(args, mut i, flag, iv)?
+        } else if flag == "--speaker2-voice" {
+            f.speaker2_voice = take_val(args, mut i, flag, iv)?
+        } else if flag == "--profile" || flag == "-P" {
+            f.profile = take_val(args, mut i, flag, iv)?
+        } else if flag == "--model" || flag == "-m" {
+            f.model = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--style" {
+            f.style = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--sample-rate" {
+            let v = take_val(args, mut i, flag, iv)?
+            let sr = std.num.parse_u64(v) catch { _ => fail CliError { message: "Invalid --sample-rate '${v}' (use 24000 or 48000)" } }
+            f.sample_rate = gemini_tts_tool_core.validate_sample_rate(sr.to_u32()) catch {
+                e => fail CliError { message: e.message }
+            }
+        } else if flag == "--api-key" {
+            f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        } else if raw.starts_with("-") && raw != "-" {
+            fail CliError { message: "Unknown option: ${raw}" }
+        } else {
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+priv fn execute_tts_request(
+    model_name: str,
+    payload_json: str,
+    output_path: str,
+    sample_rate: u32,
+    api_key: Option<str>,
+    success_label: str,
+    json_output: bool,
+    dry_run: bool,
+) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload_json) }
+    }
+    let key = gemini_client.resolve_api_key(api_key, true) catch {
+        e => fail CliError { message: e.message }
+    }
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), key, model_name, payload_json) catch {
+        e => fail CliError { message: "Failed to synthesize speech: ${e.message}" }
+    }
+    let (raw_audio, usage_opt) = gemini_tts_tool_core.extract_audio_and_usage(resp, model_name) catch {
+        e => fail CliError { message: e.message }
+    }
+    let written = save_wav_file(raw_audio, output_path, sample_rate)?
+    if json_output {
+        let usage_s = match usage_opt {
+            .Some(u) => std.json.encode(u),
+            .None => "null",
+        }
+        let body = "{\"ok\":true,\"output\":${gemini_core.json_quote(output_path)},\"model\":${gemini_core.json_quote(model_name)},\"sample_rate\":${sample_rate},\"bytes\":${written},\"usage\":${usage_s}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    let err_lines: Vec<str> = [success_label.clone()]
+    if usage_opt is .Some(u) {
+        err_lines.push(u.format_summary())
+    }
+    CmdOutcome { stderr: std.text.join(err_lines, "\n") }
+}
+
+pub fn cmd_synthesize(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_tts_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: synthesize_help_text() } }
+    validate_wav_path(f.output)?
+    let text = if f.use_stdin {
+        read_all_stdin()?
+    } else if f.input is .Some(t) {
+        t
+    } else if !f.positionals.is_empty() {
+        f.positionals[0u64].clone()
+    } else {
+        fail CliError { message: "No input provided. Provide TEXT argument, use --input, or use --stdin" }
+    }
+    let model = gemini_tts_tool_core.validate_model(f.model ?? gemini_tts_tool_core.DEFAULT_MODEL) catch {
+        e => fail CliError { message: e.message }
+    }
+    let payload = gemini_tts_tool_core.build_single_voice_payload(text, f.voice, model, f.style) catch {
+        e => fail CliError { message: e.message }
+    }
+    let out_path = expand_home(f.output)
+    execute_tts_request(
+        model,
+        payload,
+        out_path,
+        f.sample_rate,
+        f.api_key,
+        "✓ Speech synthesized successfully: ${out_path}",
+        f.json_output,
+        f.dry_run,
+    )?
+}
+
+pub fn cmd_render(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = parse_tts_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: render_help_text() } }
+    if f.profile.is_empty() {
+        fail CliError { message: "Missing required option: --profile / -P <name>" }
+    }
+    validate_wav_path(f.output)?
+    let text = if f.use_stdin {
+        read_all_stdin()?
+    } else if f.input is .Some(in_file) {
+        read_text_file(expand_home(in_file))?
+    } else {
+        fail CliError { message: "Provide --input <file> or --stdin" }
+    }
+    let (p_path, profiles) = load_local_profiles()?
+    let prof = gemini_tts_tool_core.find_profile(profiles, f.profile, p_path) catch {
+        e => fail CliError { message: e.message }
+    }
+    let model = gemini_tts_tool_core.validate_model(f.model ?? prof.model) catch {
+        e => fail CliError { message: e.message }
+    }
+    let base_s: Option<str> = if prof.style.is_empty() { Option.None } else { Option.Some(prof.style.clone()) }
+    let eff_style = gemini_tts_tool_core.compose_style(base_s, f.style)
+    let payload = gemini_tts_tool_core.build_single_voice_payload(text, prof.voice, model, eff_style) catch {
+        e => fail CliError { message: e.message }
+    }
+    let out_path = expand_home(f.output)
+    execute_tts_request(
+        model,
+        payload,
+        out_path,
+        f.sample_rate,
+        f.api_key,
+        "✓ Rendered ${prof.name} (${prof.voice}) -> ${out_path}",
+        f.json_output,
+        f.dry_run,
+    )?
+}
+
+pub fn cmd_multi_voice(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let f = parse_tts_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: multi_voice_help_text() } }
+    let in_file = match f.input_file {
+        .Some(p) => p,
+        .None => fail CliError { message: "Missing required option: --input-file <dialogue.txt>" },
+    }
+    validate_wav_path(f.output)?
+    let dialogue = read_text_file(expand_home(in_file))?
+    let model = gemini_tts_tool_core.validate_model(f.model ?? gemini_tts_tool_core.DEFAULT_MODEL) catch {
+        e => fail CliError { message: e.message }
+    }
+    let payload = gemini_tts_tool_core.build_multi_voice_payload(gemini_tts_tool_core.MultiVoiceRequest {
+        dialogue: dialogue,
+        speaker1_voice: f.speaker1_voice,
+        speaker2_voice: f.speaker2_voice,
+        model: model.clone(),
+        style: f.style,
+    }) catch {
+        e => fail CliError { message: e.message }
+    }
+    let out_path = expand_home(f.output)
+    execute_tts_request(
+        model,
+        payload,
+        out_path,
+        f.sample_rate,
+        f.api_key,
+        "✓ Multi-voice dialogue synthesized successfully: ${out_path}",
+        f.json_output,
+        f.dry_run,
+    )?
+}
+
+pub fn cmd_list_voices(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(std.json.encode(gemini_tts_tool_core.all_voices())) }
+    }
+    CmdOutcome { stdout: gemini_tts_tool_core.format_voices_list() }
+}
+
+pub fn cmd_list_models(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        let pairs = gemini_tts_tool_core.all_model_pairs()
+        let items: Vec<str> = []
+        let i: u64 = 0u64
+        while i < pairs.len() {
+            let (a, m) = pairs[i]
+            items.push("{\"alias\":${gemini_core.json_quote(a)},\"model\":${gemini_core.json_quote(m)}}")
+            i = i + 1u64
+        }
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty("[${std.text.join(items, ",")}]") }
+    }
+    CmdOutcome { stdout: gemini_tts_tool_core.format_models_list() }
+}
+
+pub fn cmd_list_profiles(args: [str]) -> CmdOutcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let (p_path, profiles) = load_local_profiles()?
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(std.json.encode(profiles)) }
+    }
+    CmdOutcome { stdout: gemini_tts_tool_core.format_profiles_list(p_path, profiles) }
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-tts-tool — Native Blood CLI & MCP server for Google Gemini Text-to-Speech
+
+Usage:
+  gemini-tts-tool <command> [options]
+
+Commands:
+  synthesize      Synthesize single-voice speech to uncompressed 48/24 kHz PCM WAV
+  render          Render speech from a named profile in ~/.config/gemini-tts/profiles.yaml
+  multi-voice     Synthesize a 2-speaker dialogue file to uncompressed WAV
+  list-voices     List all 30 Gemini TTS voices
+  list-models     List all 5 Gemini TTS models and aliases
+  list-profiles   List named voice profiles from ~/.config/gemini-tts/profiles.yaml
+  guide           Print 1-screen agent cheat sheet
+  mcp             Run native stdio MCP server with warm HTTP/TLS pool
+
+Examples:
+  gemini-tts-tool synthesize "Hello world" -o greeting.wav --voice Zephyr
+  gemini-tts-tool render --profile eve --input line.txt -o eve.wav --style "Slight dry irony"
+  gemini-tts-tool multi-voice --input-file dialogue.txt -o podcast.wav
+  gemini-tts-tool list-profiles
+"""
+}
+
+pub fn synthesize_help_text() -> str {
+    """
+Usage: gemini-tts-tool synthesize [TEXT] -o FILE.wav [OPTIONS]
+
+Options:
+  -i, --input TEXT        Text to synthesize (alternative to positional TEXT)
+  -s, --stdin             Read text from stdin
+  -o, --output FILE.wav   Output uncompressed PCM WAV file (required)
+  --voice NAME            Voice name (default: Puck; see list-voices)
+  -m, --model NAME        flash (gemini-3.8-flash-tts), lite, flash-3.1, flash-2.5, pro
+  --style TEXT            Natural language delivery/style instruction
+  --sample-rate HZ        24000 or 48000 (default: 48000 via 127-tap Kaiser VHQ upsampler)
+  --api-key KEY           Override GOOGLE_API_KEY / GEMINI_API_KEY
+  --json / --dry-run      Emit structured JSON / print API payload without calling API
+"""
+}
+
+pub fn render_help_text() -> str {
+    """
+Usage: gemini-tts-tool render -P PROFILE -o FILE.wav (--input FILE | --stdin) [OPTIONS]
+
+Options:
+  -P, --profile NAME      Profile name in ~/.config/gemini-tts/profiles.yaml (or GEMINI_TTS_PROFILES)
+  -i, --input FILE        Input text file to synthesize
+  --stdin                 Read text from stdin
+  -o, --output FILE.wav   Output uncompressed PCM WAV file (required)
+  --style TEXT            Per-line acting direction layered on top of profile base style
+  -m, --model NAME        Override profile model (e.g. flash, lite)
+  --sample-rate HZ        24000 or 48000 (default: 48000)
+  --json / --dry-run      Emit structured JSON / print API payload without calling API
+"""
+}
+
+pub fn multi_voice_help_text() -> str {
+    """
+Usage: gemini-tts-tool multi-voice --input-file FILE -o FILE.wav [OPTIONS]
+
+Options:
+  --input-file FILE       Dialogue file with 'Speaker: text' lines (2 speakers, required)
+  -o, --output FILE.wav   Output uncompressed PCM WAV file (required)
+  --speaker1-voice NAME   Voice for alphabetically first speaker (default: Kore)
+  --speaker2-voice NAME   Voice for alphabetically second speaker (default: Puck)
+  -m, --model NAME        Model alias or full name (default: flash = gemini-3.8-flash-tts)
+  --style TEXT            Optional style direction for the dialogue
+  --sample-rate HZ        24000 or 48000 (default: 48000)
+  --json / --dry-run      Emit structured JSON / print API payload without calling API
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-tts-tool — Agent Cheat Sheet
+===================================
+Auth     : GOOGLE_API_KEY (preferred) or GEMINI_API_KEY env var, or --api-key
+Output   : Strictly uncompressed PCM WAV (default 48000 Hz via 127-tap Kaiser VHQ
+           24->48 kHz upsampler with -2.0 dB headroom trim; optional --sample-rate 24000)
+Profiles : ~/.config/gemini-tts/profiles.yaml (override via GEMINI_TTS_PROFILES)
+Models   : flash (gemini-3.8-flash-tts, def), lite (gemini-3.8-flash-lite-tts),
+           flash-3.1, flash-2.5, pro
+Commands : synthesize, render, multi-voice, list-voices, list-models, list-profiles, mcp
+MCP      : Run 'gemini-tts-tool mcp' for warm-TLS stdio tools (tts_synthesize,
+           tts_render, tts_multi_voice, tts_list_voices, tts_list_models, tts_list_profiles)
+"""
+}

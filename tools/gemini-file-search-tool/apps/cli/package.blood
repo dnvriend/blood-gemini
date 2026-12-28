@@ -1,0 +1,16 @@
+Package {
+    name: "gemini_file_search_tool_cli"
+    version: "1.0.0"
+    src: "src"
+    entry: "gemini_file_search_tool_cli.main"
+    caps: [.Stdio, .Env, .Fs, .Net, .Clock, .Random, .Scheduler, .Process]
+    test_caps: [.Stdio, .Env, .Fs, .Clock]
+    deps: [
+        Dep { name: "gemini_file_search_tool_core", caps: [] }
+        Dep { name: "gemini_core", caps: [] }
+        Dep { name: "gemini_client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

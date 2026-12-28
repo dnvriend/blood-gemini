@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-nano-banana-tool": {
+      "command": "gemini-nano-banana-tool",
+      "args": ["mcp"]
+    }
+  }
+}

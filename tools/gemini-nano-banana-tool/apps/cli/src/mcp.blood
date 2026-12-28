@@ -1,0 +1,280 @@
+/// Native stdio MCP server for gemini-nano-banana-tool with warm HTTP/TLS pooling.
+namespace gemini_nano_banana_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpGenerateArgs {
+    prompt: str
+    output: str
+    model: str = "gemini-nano-banana-2.1"
+    aspect_ratio: str = "1:1"
+    resolution: str = ""
+    reference_images: Vec<str> = []
+    search: bool = false
+    image_search: bool = false
+    thinking_level: str = ""
+    include_thoughts: bool = false
+    jpeg_quality: u64 = 92u64
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpEditArgs {
+    prompt: str
+    input_image: str
+    output: str
+    model: str = "gemini-nano-banana-2.1"
+    aspect_ratio: str = "1:1"
+    resolution: str = ""
+    thinking_level: str = ""
+    include_thoughts: bool = false
+    jpeg_quality: u64 = 92u64
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPromptgenArgs {
+    description: str
+    template: str = ""
+    category: str = ""
+    style: str = ""
+    model: str = "gemini-3.5-flash"
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInspectArgs {
+    path: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpModelFilterArgs {
+    model: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpBatchSubmitArgs {
+    prompts_file: str
+    model: str = "gemini-nano-banana-2.1"
+    aspect_ratio: str = "1:1"
+    resolution: str = ""
+    display_name: str = ""
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpBatchJobArgs {
+    job_name: str
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_GEN_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Text prompt for image generation."},"output":{"type":"string","description":"Output image path (.png, .jpg, .webp, .gif, .bmp)."},"model":{"type":"string","description":"Model ID or alias: gemini-nano-banana-2.1 (default), lite, flash, pro."},"aspect_ratio":{"type":"string","description":"Aspect ratio e.g. 1:1, 16:9, 9:16, 4:3, 21:9."},"resolution":{"type":"string","description":"Optional: 512 (Flash only), 1K, 2K, 4K."},"reference_images":{"type":"array","items":{"type":"string"},"description":"Up to 14 local reference image paths."},"search":{"type":"boolean","description":"Enable Google Search grounding."},"image_search":{"type":"boolean","description":"Enable Google Image Search grounding (2.1/Flash only)."},"thinking_level":{"type":"string","description":"minimal or high (2.1/Flash)."},"include_thoughts":{"type":"boolean"},"jpeg_quality":{"type":"integer","description":"JPEG quality 1-100 when saving .jpg/.jpeg (default 92)."},"dry_run":{"type":"boolean","description":"Return JSON request payload without calling the API."}},"required":["prompt","output"],"additionalProperties":false}"#
+
+const MCP_EDIT_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Natural language edit instruction."},"input_image":{"type":"string","description":"Input image path to edit."},"output":{"type":"string","description":"Output image path (.png, .jpg, .webp)."},"model":{"type":"string"},"aspect_ratio":{"type":"string"},"resolution":{"type":"string"},"thinking_level":{"type":"string"},"include_thoughts":{"type":"boolean"},"jpeg_quality":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["prompt","input_image","output"],"additionalProperties":false}"#
+
+const MCP_PROMPTGEN_SCHEMA: str = r#"{"type":"object","properties":{"description":{"type":"string","description":"Simple description to expand into a detailed image prompt."},"template":{"type":"string","description":"Optional template name (use list_templates)."},"category":{"type":"string"},"style":{"type":"string"},"model":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["description"],"additionalProperties":false}"#
+
+const MCP_INSPECT_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Local image file path to inspect."}},"required":["path"],"additionalProperties":false}"#
+
+const MCP_MODEL_FILTER_SCHEMA: str = r#"{"type":"object","properties":{"model":{"type":"string","description":"Optional model ID or alias to filter ratios."}},"additionalProperties":false}"#
+
+const MCP_BATCH_SUBMIT_SCHEMA: str = r#"{"type":"object","properties":{"prompts_file":{"type":"string","description":"Path to prompts file (one per line, optional ':: ref1.png,ref2.png')."},"model":{"type":"string"},"aspect_ratio":{"type":"string"},"resolution":{"type":"string"},"display_name":{"type":"string"},"dry_run":{"type":"boolean","description":"Preview plan and 50% batch cost estimate without calling API."}},"required":["prompts_file"],"additionalProperties":false}"#
+
+const MCP_BATCH_JOB_SCHEMA: str = r#"{"type":"object","properties":{"job_name":{"type":"string","description":"Batch job resource name (e.g. batches/123456)."}},"required":["job_name"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+priv fn opt_nonempty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+pub fn serve_mcp() needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "generate_image",
+                    "Generate an image using Gemini Nano Banana (2.1/Lite/Flash/Pro) with optional reference images, search grounding, and native PNG/JPEG/WebP output.",
+                    mcp.Schema.parse(MCP_GEN_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "edit_image",
+                    "Edit an existing local image using natural language instructions.",
+                    mcp.Schema.parse(MCP_EDIT_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "enhance_prompt",
+                    "Expand a short image description into a detailed prompt using Gemini prompt engineering templates.",
+                    mcp.Schema.parse(MCP_PROMPTGEN_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "inspect_image",
+                    "Inspect a local image file (format, MIME type, width, height, channels, alpha, bytes) natively with zero external tools.",
+                    mcp.Schema.parse(MCP_INSPECT_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "list_models",
+                    "List all supported Nano Banana image models, pricing, resolutions, and capabilities.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "list_aspect_ratios",
+                    "List supported aspect ratios and 1K baseline dimensions (optionally filtered by model).",
+                    mcp.Schema.parse(MCP_MODEL_FILTER_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "list_templates",
+                    "List all 14 prompt enhancement templates.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "batch_submit",
+                    "Submit a prompts file to the Gemini Batch API (50% cost) or preview with dry_run=true.",
+                    mcp.Schema.parse(MCP_BATCH_SUBMIT_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "batch_status",
+                    "Fetch one-shot status of a Gemini Batch API job.",
+                    mcp.Schema.parse(MCP_BATCH_JOB_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "batch_list",
+                    "List recent Gemini Batch API jobs.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_nano_banana_tool_core.APP_NAME.clone(),
+            gemini_nano_banana_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini Nano Banana image server over a warm TLS pool. Default model: gemini-nano-banana-2.1. Use dry_run=true to inspect payloads or batch cost before spending.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail cli_err(message)
+        mcp.stdio.Error { message, .. } => fail cli_err(message)
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match call.name {
+            "generate_image" => {
+                let a = call.decode<McpGenerateArgs>()?
+                let q = if a.jpeg_quality < 1u64 || a.jpeg_quality > 100u64 { 92u32 } else { a.jpeg_quality.to_u32() }
+                let out = execute_generate(GenFlags {
+                    positionals: [a.prompt],
+                    output: a.output,
+                    images: a.reference_images,
+                    aspect_ratio: a.aspect_ratio,
+                    model: opt_nonempty(a.model),
+                    resolution: opt_nonempty(a.resolution),
+                    thinking_level: opt_nonempty(a.thinking_level),
+                    include_thoughts: a.include_thoughts,
+                    search: a.search,
+                    image_search: a.image_search,
+                    jpeg_quality: q,
+                    dry_run: a.dry_run,
+                })?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "edit_image" => {
+                let a = call.decode<McpEditArgs>()?
+                let q = if a.jpeg_quality < 1u64 || a.jpeg_quality > 100u64 { 92u32 } else { a.jpeg_quality.to_u32() }
+                let out = execute_edit(GenFlags {
+                    positionals: [a.prompt],
+                    input_image: a.input_image,
+                    output: a.output,
+                    aspect_ratio: a.aspect_ratio,
+                    model: opt_nonempty(a.model),
+                    resolution: opt_nonempty(a.resolution),
+                    thinking_level: opt_nonempty(a.thinking_level),
+                    include_thoughts: a.include_thoughts,
+                    jpeg_quality: q,
+                    dry_run: a.dry_run,
+                })?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "enhance_prompt" => {
+                let a = call.decode<McpPromptgenArgs>()?
+                let tpl = opt_nonempty(a.template)
+                let cat = opt_nonempty(a.category)
+                let st = opt_nonempty(a.style)
+                if a.dry_run {
+                    let (payload, _) = gemini_nano_banana_tool_core.build_promptgen_payload(a.description, tpl, cat, st) catch {
+                        e => fail cli_err(e.message)
+                    }
+                    return mcp.Tool.Result.text(gemini_core.dump_json_pretty(payload))
+                }
+                let key = resolve_api_auth(.None, false, .None, .None)?
+                let res = run_promptgen_api(key, a.description, tpl, cat, st, a.model)?
+                mcp.Tool.Result.text(gemini_nano_banana_tool_core.format_promptgen_json(res))
+            }
+            "inspect_image" => {
+                let a = call.decode<McpInspectArgs>()?
+                let out = cmd_info([a.path, "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "list_models" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(gemini_nano_banana_tool_core.format_models_json())
+            }
+            "list_aspect_ratios" => {
+                let a = call.decode<McpModelFilterArgs>()?
+                let txt = gemini_nano_banana_tool_core.format_aspect_ratios_json(opt_nonempty(a.model)) catch {
+                    e => fail cli_err(e.message)
+                }
+                mcp.Tool.Result.text(txt)
+            }
+            "list_templates" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(gemini_nano_banana_tool_core.format_templates_json())
+            }
+            "batch_submit" => {
+                let a = call.decode<McpBatchSubmitArgs>()?
+                let out = execute_batch_submit(BatchFlags {
+                    prompts_file: a.prompts_file,
+                    model: a.model,
+                    aspect_ratio: a.aspect_ratio,
+                    resolution: opt_nonempty(a.resolution),
+                    display_name: opt_nonempty(a.display_name),
+                    dry_run: a.dry_run,
+                })?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "batch_status" => {
+                let a = call.decode<McpBatchJobArgs>()?
+                let key = resolve_api_auth(.None, false, .None, .None)?
+                let job = batch_get_job(gemini_client.GeminiConfig.default(), key, a.job_name) catch {
+                    e => fail cli_err(e.message)
+                }
+                mcp.Tool.Result.text(gemini_nano_banana_tool_core.format_batch_status_json(job))
+            }
+            "batch_list" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                let out = cmd_batch(["list"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

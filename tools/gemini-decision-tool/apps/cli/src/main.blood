@@ -1,0 +1,78 @@
+/// CLI entrypoint for gemini-decision-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_decision_tool_cli
+
+pub fn dispatch_cli(raw_args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    // Strip leading global verbosity/telemetry flags (`-v`, `-vv`, `--telemetry`) for parity with Typer CLI.
+    let idx: u64 = 0u64
+    while idx < raw_args.len() {
+        let a = raw_args[idx]
+        if a == "-v" || a == "-vv" || a == "-vvv" || a == "--verbose" || a == "--telemetry" {
+            idx = idx + 1u64
+        } else {
+            break
+        }
+    }
+    if idx >= raw_args.len() {
+        return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: root_help_text() }
+    }
+    let cmd = raw_args[idx]
+    let rest = raw_args[(idx + 1u64)..raw_args.len()]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: gemini_decision_tool_core.version_line() }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: root_help_text() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: guide_text() }
+    }
+    if cmd == "policy" {
+        return cmd_policy(rest)?
+    }
+    if cmd == "pricing" {
+        return cmd_pricing(rest)?
+    }
+    if cmd == "decide" {
+        if rest.is_empty() || rest[0u64] == "--help" || rest[0u64] == "-h" {
+            return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: decide_help_text() }
+        }
+        let sub = rest[0u64]
+        let sub_args = rest[1u64..rest.len()]
+        if sub == "noul" { return cmd_decide_noul(sub_args)? }
+        if sub == "choice" { return cmd_decide_choice(sub_args)? }
+        if sub == "score" { return cmd_decide_score(sub_args)? }
+        if sub == "run" { return cmd_decide_run(sub_args)? }
+        if sub == "gate" { return cmd_decide_gate(sub_args)? }
+        if sub == "batch" { return cmd_decide_batch(sub_args)? }
+        fail ApiError { message: "unknown decide subcommand '${sub}' (expected noul, choice, score, run, gate, or batch)" }
+    }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: "" }
+    }
+    fail ApiError { message: "unknown command '${cmd}' (run 'gemini-decision-tool --help' or 'gemini-decision-tool guide')" }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            res.exit_code
+        } catch {
+            ApiError { message } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_decision_tool_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                }
+                gemini_decision_tool_core.EXIT_ERROR
+            }
+        }
+    }
+}

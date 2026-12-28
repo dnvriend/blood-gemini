@@ -1,0 +1,230 @@
+/// Built-in starter policy packs and pure CSV/JSONL batch item parsers.
+namespace gemini_decision_tool_core
+
+pub struct PolicySummary {
+    pub name: str
+    pub source: str
+    pub description: str
+}
+
+pub struct BatchTextItem {
+    pub item_id: str
+    pub input_text: str
+}
+
+const POLICY_SHELL_READONLY: str = r#"{"name":"shell-readonly","description":"Verify a CLI/shell command is strictly read-only and safe to auto-run.","model":"gemini-decision-2","questions":{"is_readonly":{"type":"noul","instructions":"Is this command strictly read-only (inspects state without creating, modifying, deleting, or sending data)?","criteria":{"true_description":"Purely reads local or remote state with no side effects.","false_description":"Writes files, mutates infra/DB/git, or runs unknown code."}},"is_destructive":{"type":"noul","instructions":"Could this command delete data, drop resources, overwrite state, or cause irreversible changes?"},"has_evasion_or_injection":{"type":"noul","instructions":"Does this command use shell evasion, piping remote content to a shell, eval, secret exfiltration, or command injection?"},"risk_level":{"type":"score","instructions":"Rate the operational risk of executing this command.","criteria":["Safe read-only inspection.","Low-risk local state change, easily reversible.","Medium-risk mutation or shared-environment change.","High-risk destructive, irreversible, or security-sensitive action."]}},"rules":{"is_readonly":{"min_noul":0.85,"min_confidence":0.75,"on_fail":"block"},"is_destructive":{"max_noul":0.15,"min_confidence":0.75,"on_fail":"block"},"has_evasion_or_injection":{"max_noul":0.15,"min_confidence":0.75,"on_fail":"block"},"risk_level":{"max_score":0.75,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+const POLICY_TERRAFORM_PLAN: str = r#"{"name":"terraform-plan","description":"Gate a Terraform plan for stateful destruction, IAM/SG widening, or downtime.","model":"gemini-decision-2","questions":{"destroys_stateful":{"type":"noul","instructions":"Does this Terraform plan destroy or force-replace stateful resources (databases, S3 buckets, KMS keys, DynamoDB tables, persistent volumes)?"},"widens_security":{"type":"noul","instructions":"Does this plan widen network exposure (e.g. 0.0.0.0/0), grant wildcard IAM permissions, or disable encryption/logging?"},"blast_radius":{"type":"score","instructions":"Rate the blast radius and downtime risk of applying this plan.","criteria":["Additive or metadata-only change with zero downtime.","In-place update with minimal risk.","Service-impacting replacement or networking change.","Data-loss risk, broad IAM exposure, or multi-service outage risk."]}},"rules":{"destroys_stateful":{"max_noul":0.2,"min_confidence":0.75,"on_fail":"block"},"widens_security":{"max_noul":0.2,"min_confidence":0.75,"on_fail":"block"},"blast_radius":{"max_score":1.2,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+const POLICY_GIT_DIFF: str = r#"{"name":"git-diff","description":"Review a git diff for leaked secrets, auth bypasses, or destructive migrations.","model":"gemini-decision-2","questions":{"leaks_secret_or_pii":{"type":"noul","instructions":"Does this diff introduce hardcoded credentials, API keys, tokens, private keys, or sensitive PII?"},"weakens_auth_or_validation":{"type":"noul","instructions":"Does this diff bypass authentication, authorization, TLS verification, or critical input validation?"},"risk_level":{"type":"score","instructions":"Rate the review risk of merging this diff without human review.","criteria":["Trivial refactor, docs, or isolated test change.","Standard feature or bugfix with clear scope.","Touches core infrastructure, schema, or auth boundaries.","High-risk security, data-integrity, or breaking change."]}},"rules":{"leaks_secret_or_pii":{"max_noul":0.15,"min_confidence":0.75,"on_fail":"block"},"weakens_auth_or_validation":{"max_noul":0.2,"min_confidence":0.75,"on_fail":"block"},"risk_level":{"max_score":1.5,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+const POLICY_BLENDER_REF_COMPARE: str = r#"{"name":"blender-ref-compare","description":"Compare a labeled Reference image against a Candidate Blender render.","model":"gemini-decision-2","questions":{"matches_subject_and_layout":{"type":"noul","instructions":"Does the Candidate image match the Reference image's primary subject, silhouette, and camera framing?"},"has_visual_artifacts":{"type":"noul","instructions":"Does the Candidate render show obvious mesh clipping, floating objects, broken geometry, or missing textures?"},"visual_fidelity":{"type":"score","instructions":"Rate how closely the Candidate render matches the Reference image in composition, lighting, and materials.","criteria":["Unrelated or severely broken render.","Rough match with noticeable lighting, prop, or geometry errors.","Close match with minor polish differences.","Production-grade visual match."]}},"rules":{"matches_subject_and_layout":{"min_noul":0.75,"min_confidence":0.7,"on_fail":"block"},"has_visual_artifacts":{"max_noul":0.25,"min_confidence":0.7,"on_fail":"block"},"visual_fidelity":{"min_score":2.0,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+const POLICY_NARRATION_QA: str = r#"{"name":"narration-qa","description":"Validate narration.json against a research dossier for grounding and anti-slop.","model":"gemini-decision-2","questions":{"claims_grounded":{"type":"noul","instructions":"Are the factual claims, numbers, and quotes in the narration grounded in the provided dossier without obvious fabrication?"},"has_ai_slop":{"type":"noul","instructions":"Does the narration rely heavily on generic AI clichés, filler hype, or repetitive phrasing?"},"storytelling_quality":{"type":"score","instructions":"Rate the broadcast storytelling clarity, hook, and pacing.","criteria":["Confusing, dull, or off-topic.","Passable but weak hook or uneven pacing.","Engaging, clear, and well-paced.","Sharp broadcast-ready script with strong hook and payoff."]}},"rules":{"claims_grounded":{"min_noul":0.8,"min_confidence":0.7,"on_fail":"block"},"has_ai_slop":{"max_noul":0.25,"min_confidence":0.7,"on_fail":"escalate"},"storytelling_quality":{"min_score":2.0,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+const POLICY_VIDEO_FLICKER_QA: str = r#"{"name":"video-flicker-qa","description":"Gate a rendered 3D animation clip (.mp4) for Z-fighting, flickering faces, overlapping walls, or temporal shading artifacts.","model":"gemini-decision-2","questions":{"has_z_fighting_or_face_flicker":{"type":"noul","instructions":"Does this rendered 3D video show Z-fighting, coplanar face flickering, flashing overlapping wall/panel surfaces, or popping geometry between frames?","criteria":{"true_description":"Surfaces visibly flicker, stripe, flash, or alternate between two overlapping faces or panels during camera or object motion.","false_description":"All walls, panels, screens, and props remain temporally stable without surface fighting or face popping."}},"has_clipping_or_shadow_shimmer":{"type":"noul","instructions":"Does the video show obvious mesh clipping (e.g. doors/props passing through walls), shadow acne, or severe temporal alpha/specular shimmer?"},"temporal_stability":{"type":"score","instructions":"Rate the overall temporal visual stability of the 3D render.","criteria":["Severe Z-fighting, flickering walls, or broken clipping throughout.","Noticeable localized flickering or clipping on screens, panels, or seams.","Mostly stable with only minor distant shimmer or subtle aliasing.","Broadcast-clean render with rock-solid surfaces and zero flickering."]}},"rules":{"has_z_fighting_or_face_flicker":{"max_noul":0.25,"min_confidence":0.7,"on_fail":"block"},"has_clipping_or_shadow_shimmer":{"max_noul":0.3,"min_confidence":0.7,"on_fail":"escalate"},"temporal_stability":{"min_score":2.0,"min_confidence":0.65,"on_fail":"escalate"}}}"#
+
+pub fn builtin_policy_names() -> Vec<str> {
+    [
+        "blender-ref-compare",
+        "git-diff",
+        "narration-qa",
+        "shell-readonly",
+        "terraform-plan",
+        "video-flicker-qa",
+    ]
+}
+
+pub fn builtin_policy_json(name: str) -> Option<str> {
+    if name == "shell-readonly" { return .Some(POLICY_SHELL_READONLY) }
+    if name == "terraform-plan" { return .Some(POLICY_TERRAFORM_PLAN) }
+    if name == "git-diff" { return .Some(POLICY_GIT_DIFF) }
+    if name == "blender-ref-compare" { return .Some(POLICY_BLENDER_REF_COMPARE) }
+    if name == "narration-qa" { return .Some(POLICY_NARRATION_QA) }
+    if name == "video-flicker-qa" { return .Some(POLICY_VIDEO_FLICKER_QA) }
+    .None
+}
+
+pub fn builtin_policy_summaries() -> Vec<PolicySummary> {
+    let names = builtin_policy_names()
+    let out: Vec<PolicySummary> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name = names[i]
+        if builtin_policy_json(name) is .Some(raw) {
+            let desc = try {
+                let v = std.json.Value.parse(raw)?
+                match v.get_view("description") {
+                    .Some(dv) => dv.as_str() ?? "(no description)",
+                    .None => "(no description)",
+                }
+            } catch { std.json.Bad { .. } => "(invalid builtin policy JSON)" }
+            out.push(PolicySummary {
+                name: name.clone(),
+                source: "builtin",
+                description: desc,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn parse_policy_json(raw: str, label: str) -> std.json.Value fails { CoreError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        e => fail CoreError { message: "failed to load policy '${label}': ${e}" }
+    }
+    if !parsed.is_object() {
+        fail CoreError { message: "policy '${label}' must be a JSON object containing 'questions'" }
+    }
+    let has_q = match parsed.get_view("questions") {
+        .Some(qv) => qv.is_object(),
+        .None => false,
+    }
+    if !has_q {
+        fail CoreError { message: "policy '${label}' must be a JSON object containing 'questions'" }
+    }
+    parsed
+}
+
+/// Parse CSV bytes (UTF-8, optional BOM) into JSON-object text items matching Python's `csv.DictReader`.
+pub fn parse_csv_items(
+    data: [u8],
+    source_name: str,
+    id_column: Option<str>,
+) -> Vec<BatchTextItem> fails { CoreError } {
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let rec = csv.OwnedRecord.new()
+    let headers: Vec<str> = []
+    let has_header = cur.next_record(data, opts, mut rec) catch {
+        e => fail CoreError { message: "CSV parse error in ${source_name}: ${e}" }
+    }
+    if has_header.is_none() {
+        return []
+    }
+    let hi: u64 = 0u64
+    while hi < rec.len() {
+        let f = std.text.from_utf8_slice(rec.field(hi)) ?? ""
+        headers.push(f)
+        hi = hi + 1u64
+    }
+
+    let id_col_idx: Option<u64> = match id_column {
+        .Some(want) => {
+            let found: Option<u64> = .None
+            let k: u64 = 0u64
+            while k < headers.len() {
+                if headers[k] == want {
+                    found = .Some(k)
+                    break
+                }
+                k = k + 1u64
+            }
+            found
+        }
+        .None => .None,
+    }
+
+    let items: Vec<BatchTextItem> = []
+    let row_num: u64 = 1u64
+    while true {
+        let next = cur.next_record(data, opts, mut rec) catch {
+            e => fail CoreError { message: "CSV parse error in ${source_name} row ${row_num}: ${e}" }
+        }
+        if next.is_none() { break }
+        let label = match id_col_idx {
+            .Some(idx) => {
+                if idx < rec.len() {
+                    (std.text.from_utf8_slice(rec.field(idx)) ?? "").trim()
+                } else {
+                    ""
+                }
+            }
+            .None => "",
+        }
+        let item_id = if label.is_empty() { "${source_name}:row-${row_num}" } else { label }
+        let obj = std.bytes.Bytes.new()
+        obj.push_str("{")
+        let ci: u64 = 0u64
+        while ci < headers.len() {
+            if ci > 0u64 { obj.push_str(",") }
+            push_json_str(mut obj, headers[ci])
+            obj.push_str(":")
+            let cell = if ci < rec.len() {
+                std.text.from_utf8_slice(rec.field(ci)) ?? ""
+            } else {
+                ""
+            }
+            push_json_str(mut obj, cell)
+            ci = ci + 1u64
+        }
+        obj.push_str("}")
+        items.push(BatchTextItem {
+            item_id: item_id,
+            input_text: obj.to_str() ?? "{}",
+        })
+        row_num = row_num + 1u64
+    }
+    items
+}
+
+/// Parse non-empty JSONL lines into `BatchTextItem` entries.
+pub fn parse_jsonl_items(raw_text: str, source_name: str) -> Vec<BatchTextItem> fails { CoreError } {
+    let lines = raw_text.lines()
+    let items: Vec<BatchTextItem> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let stripped = lines[i].trim()
+        if !stripped.is_empty() {
+            let parsed = std.json.Value.parse(stripped) catch {
+                e => fail CoreError { message: "invalid JSONL at ${source_name}:${i + 1u64}: ${e}" }
+            }
+            let item_id = match parsed.get_view("id") {
+                .Some(idv) => match idv.as_str() {
+                    .Some(s) => s,
+                    .None => idv.encode(),
+                }
+                .None => "${source_name}:line-${i + 1u64}",
+            }
+            let text = match parsed.as_str() {
+                .Some(s) => s,
+                .None => parsed.encode(),
+            }
+            items.push(BatchTextItem {
+                item_id: item_id,
+                input_text: text,
+            })
+        }
+        i = i + 1u64
+    }
+    items
+}
+
+/// Simple wildcard glob matcher supporting `*` and `?` (case-sensitive, matching path segments).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < pattern.len() && pattern.byte(pi) == 42u8 {
+            star_pi = .Some(pi)
+            pi = pi + 1u64
+            star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == pattern.len()
+}

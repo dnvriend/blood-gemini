@@ -1,0 +1,150 @@
+/// Pure unit tests for gemini_music_tool_core (no I/O, no network).
+namespace gemini_music_tool_core
+
+priv fn sample_response_json() -> str {
+    let b64 = gemini_core.encode_base64(std.bytes.of_str("fake-wav-bytes"))
+    "{\"id\":\"i_1\",\"status\":\"completed\",\"model\":\"lyria-4\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"[Verse]\\nla la\"},{\"type\":\"audio\",\"mime_type\":\"audio/wav\",\"data\":\"${b64}\"}]}]}"
+}
+
+test "payload omits response_format for mp3 and adds it for wav" {
+    let p_mp3 = build_interaction_payload(.Lyria4, [.Text { text: "a melody" }], .None, .None)
+    assert p_mp3 == "{\"model\":\"lyria-4\",\"input\":[{\"type\":\"text\",\"text\":\"a melody\"}]}"
+
+    let p_mp3_explicit = build_interaction_payload(.Lyria4, [.Text { text: "a melody" }], .Some(.Mp3), .None)
+    assert p_mp3_explicit == p_mp3
+
+    let p_wav = build_interaction_payload(.Lyria4, [.Text { text: "a melody" }], .Some(.Wav), .None)
+    assert p_wav.contains("\"response_format\":{\"type\":\"audio\",\"mime_type\":\"audio/wav\"}")
+}
+
+test "payload includes previous_interaction_id and media parts" {
+    let p = build_interaction_payload(
+        .Lyria4,
+        [
+            .Text { text: "swap drums" }
+            .AudioUri { uri: "https://files.example/1", mime_type: "audio/wav" }
+        ],
+        .Some(.Wav),
+        .Some("i_prev"),
+    )
+    assert p.contains("\"previous_interaction_id\":\"i_prev\"")
+    assert p.contains("\"type\":\"audio\",\"uri\":\"https://files.example/1\",\"mime_type\":\"audio/wav\"")
+
+    let p_img = build_interaction_payload(
+        .Song,
+        [
+            .Text { text: "ambient" }
+            .Image { data: "AAAA", mime_type: "image/png" }
+        ],
+        .Some(.Wav),
+        .None,
+    )
+    assert p_img.contains("\"type\":\"image\",\"data\":\"AAAA\",\"mime_type\":\"image/png\"")
+}
+
+test "validate_generation_options guards" {
+    assert validate_generation_options(.Lyria4, .Wav, 0u64, 0u64, .None) == .None
+    assert validate_generation_options(.Lyria4, .Wav, 0u64, 1u64, .Some("i_prev")) == .None
+    assert validate_generation_options(.Song, .Wav, 2u64, 0u64, .None) == .None
+
+    let img_l4 = validate_generation_options(.Lyria4, .Wav, 1u64, 0u64, .None) ?? ""
+    assert img_l4.contains("lyria-3.5")
+
+    let too_many = validate_generation_options(.Song, .Mp3, 11u64, 0u64, .None) ?? ""
+    assert too_many.contains("at most 10")
+
+    let audio_legacy = validate_generation_options(.Song, .Wav, 0u64, 1u64, .None) ?? ""
+    assert audio_legacy.contains("instrumental audio")
+
+    let prev_legacy = validate_generation_options(.Song, .Wav, 0u64, 0u64, .Some("i_prev")) ?? ""
+    assert prev_legacy.contains("multi-turn")
+
+    let clip_wav = validate_generation_options(.Clip, .Wav, 0u64, 0u64, .None) ?? ""
+    assert clip_wav.contains("wav")
+}
+
+test "mime type helpers preserve python parity" {
+    assert audio_mime_for_path("loop.wav")? == "audio/wav"
+    assert audio_mime_for_path("stem.FLAC")? == "audio/flac"
+    assert audio_mime_for_path("demo.m4a")? == "audio/mp4"
+    assert image_mime_for_path("sunset.JPG")? == "image/jpeg"
+    assert image_mime_for_path("art.webp")? == "image/webp"
+
+    let bad_audio = try {
+        let _ = audio_mime_for_path("notes.txt")?
+        false
+    } catch {
+        e => e.message.contains("Unsupported audio type")
+    }
+    assert bad_audio
+
+    let bad_img = try {
+        let _ = image_mime_for_path("notes.txt")?
+        false
+    } catch {
+        e => e.message.contains("Unsupported image type")
+    }
+    assert bad_img
+}
+
+test "output path and sidecar path resolution" {
+    assert resolve_output_path(.None, .Wav, "output") == "output.wav"
+    assert resolve_output_path(.None, .Mp3, "output") == "output.mp3"
+    assert resolve_output_path(.None, .Wav, "edited") == "edited.wav"
+    assert resolve_output_path(.Some("custom.wav"), .Mp3, "output") == "custom.wav"
+
+    assert sidecar_path("soul.wav", ".prompt.txt") == "soul.prompt.txt"
+    assert sidecar_path("/tmp/dir/my.song.wav", ".lyrics.txt") == "/tmp/dir/my.song.lyrics.txt"
+    assert sidecar_path("/tmp/dir.v1/output", ".prompt.txt") == "/tmp/dir.v1/output.prompt.txt"
+    assert sidecar_path(".hidden", ".prompt.txt") == ".hidden.prompt.txt"
+}
+
+test "combine_prompt and response extraction" {
+    assert combine_prompt("a melody", .None) == "a melody"
+    assert combine_prompt("a melody", .Some("")) == "a melody"
+    let combined = combine_prompt("dreamy pop", .Some("  [Verse]\nhi  "))
+    assert combined == "dreamy pop\n\nUse the following lyrics:\n\n[Verse]\nhi\n"
+
+    let parsed = std.json.Value.parse(sample_response_json())?
+    let audio = extract_audio_bytes(parsed)?
+    assert std.text.from_utf8_slice(audio)? == "fake-wav-bytes"
+    assert extract_lyrics(parsed) == "[Verse]\nla la"
+    assert interaction_summary(parsed) == "id=i_1 status=completed model=lyria-4"
+
+    let empty = std.json.Value.parse("{\"steps\":[]}")?
+    assert extract_lyrics(empty) == ""
+    let missing_audio = try {
+        let _ = extract_audio_bytes(empty)?
+        false
+    } catch {
+        e => e.message.contains("No audio found")
+    }
+    assert missing_audio
+
+    // Also verify outputs[] fallback
+    let b64 = gemini_core.encode_base64(std.bytes.of_str("out-wav"))
+    let alt = std.json.Value.parse("{\"id\":\"i_2\",\"status\":\"completed\",\"model\":\"lyria-4\",\"outputs\":[{\"type\":\"text\",\"text\":\"[Outro]\"},{\"type\":\"audio\",\"mime_type\":\"audio/wav\",\"data\":\"${b64}\"}]}")?
+    assert std.text.from_utf8_slice(extract_audio_bytes(alt)?)? == "out-wav"
+    assert extract_lyrics(alt) == "[Outro]"
+}
+
+test "pricing calculations, formatting, and shell completion" {
+    assert format_cost_line(.Lyria4, 1u64) == "lyria-4: 1 request(s) x $0.10 = $0.10"
+    assert format_cost_line(.Lyria4, 3u64) == "lyria-4: 3 request(s) x $0.10 = $0.30"
+    assert format_cost_line(.Song, 1u64) == "lyria-3.5: 1 request(s) x $0.08 = $0.08"
+    assert format_cost_line(.Clip, 5u64) == "lyria-3-clip-preview: 5 request(s) x $0.04 = $0.20"
+    assert format_cost_json(.Lyria4, 4u64).contains("\"total_usd\": 0.40")
+
+    let table = format_rates_table()
+    assert table.starts_with("model                   duration")
+    assert table.ends_with("$0.04")
+    assert table.contains("lyria-4 (default)")
+    assert table.contains("lyria-3.5 (legacy)")
+    assert table.contains("lyria-3-clip-preview")
+    assert format_rates_json().contains("\"price_per_request_usd\": 0.1")
+
+    assert completion_script("zsh")?.contains("#compdef gemini-music-tool")
+    assert completion_script("bash")?.contains("complete -F")
+    assert completion_script("fish")?.contains("complete -c gemini-music-tool")
+    assert completion_script("pwsh")?.contains("Register-ArgumentCompleter")
+}

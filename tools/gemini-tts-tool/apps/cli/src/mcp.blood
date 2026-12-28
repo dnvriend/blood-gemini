@@ -1,0 +1,168 @@
+/// Native stdio MCP server for gemini-tts-tool with warm HTTP/TLS pooling across synthesis calls.
+namespace gemini_tts_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSynthesizeArgs {
+    text: str
+    output: str
+    voice: str = "Puck"
+    model: str = "flash"
+    style: str = ""
+    sample_rate: u64 = 48_000u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpRenderArgs {
+    profile: str
+    text: str
+    output: str
+    style: str = ""
+    model: str = ""
+    sample_rate: u64 = 48_000u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpMultiVoiceArgs {
+    dialogue: str
+    output: str
+    speaker1_voice: str = "Kore"
+    speaker2_voice: str = "Puck"
+    model: str = "flash"
+    style: str = ""
+    sample_rate: u64 = 48_000u64
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_SYNTH_SCHEMA: str = r#"{"type":"object","properties":{"text":{"type":"string","description":"Text to synthesize."},"output":{"type":"string","description":"Output .wav path."},"voice":{"type":"string","description":"Gemini voice name (default Puck)."},"model":{"type":"string","description":"flash (default), lite, flash-3.1, flash-2.5, pro."},"style":{"type":"string","description":"Optional delivery style instruction."},"sample_rate":{"type":"integer","description":"48000 (default) or 24000."}},"required":["text","output"],"additionalProperties":false}"#
+
+const MCP_RENDER_SCHEMA: str = r#"{"type":"object","properties":{"profile":{"type":"string","description":"Named profile from ~/.config/gemini-tts/profiles.yaml (e.g. eve, leo)."},"text":{"type":"string","description":"Line text to synthesize."},"output":{"type":"string","description":"Output .wav path."},"style":{"type":"string","description":"Optional per-line acting direction layered on profile base style."},"model":{"type":"string","description":"Optional model override."},"sample_rate":{"type":"integer","description":"48000 (default) or 24000."}},"required":["profile","text","output"],"additionalProperties":false}"#
+
+const MCP_MULTI_SCHEMA: str = r#"{"type":"object","properties":{"dialogue":{"type":"string","description":"2-speaker dialogue text with 'Speaker: line' format."},"output":{"type":"string","description":"Output .wav path."},"speaker1_voice":{"type":"string"},"speaker2_voice":{"type":"string"},"model":{"type":"string"},"style":{"type":"string"},"sample_rate":{"type":"integer"}},"required":["dialogue","output"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "tts_synthesize",
+                    "Synthesize text to an uncompressed 48/24 kHz PCM WAV using Gemini TTS over a warm HTTP/TLS pool.",
+                    mcp.Schema.parse(MCP_SYNTH_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "tts_render",
+                    "Render speech using a named character profile from ~/.config/gemini-tts/profiles.yaml.",
+                    mcp.Schema.parse(MCP_RENDER_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "tts_multi_voice",
+                    "Synthesize a 2-speaker dialogue to uncompressed PCM WAV.",
+                    mcp.Schema.parse(MCP_MULTI_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "tts_list_voices",
+                    "List all 30 Gemini TTS voices.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "tts_list_models",
+                    "List all 5 Gemini TTS models and aliases.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "tts_list_profiles",
+                    "List named character profiles from ~/.config/gemini-tts/profiles.yaml.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_tts_tool_core.APP_NAME.clone(),
+            gemini_tts_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini TTS server over a warm TLS pool. Outputs uncompressed 48 kHz (default) or 24 kHz PCM WAV.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs } {
+    try {
+        match call.name {
+            "tts_synthesize" => {
+                let a = call.decode<McpSynthesizeArgs>()?
+                let sr = gemini_tts_tool_core.validate_sample_rate(a.sample_rate.to_u32()) catch { e => fail CliError { message: e.message } }
+                let model = gemini_tts_tool_core.validate_model(a.model) catch { e => fail CliError { message: e.message } }
+                let style: Option<str> = if a.style.is_empty() { Option.None } else { Option.Some(a.style) }
+                let payload = gemini_tts_tool_core.build_single_voice_payload(a.text, a.voice, model, style) catch { e => fail CliError { message: e.message } }
+                let out_p = expand_home(a.output)
+                let res = execute_tts_request(model, payload, out_p, sr, .None, "", true, false)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "tts_render" => {
+                let a = call.decode<McpRenderArgs>()?
+                let sr = gemini_tts_tool_core.validate_sample_rate(a.sample_rate.to_u32()) catch { e => fail CliError { message: e.message } }
+                let (p_path, profs) = load_local_profiles()?
+                let prof = gemini_tts_tool_core.find_profile(profs, a.profile, p_path) catch { e => fail CliError { message: e.message } }
+                let raw_model = if a.model.is_empty() { prof.model.clone() } else { a.model }
+                let model = gemini_tts_tool_core.validate_model(raw_model) catch { e => fail CliError { message: e.message } }
+                let base_s: Option<str> = if prof.style.is_empty() { Option.None } else { Option.Some(prof.style) }
+                let line_s: Option<str> = if a.style.is_empty() { Option.None } else { Option.Some(a.style) }
+                let eff_style = gemini_tts_tool_core.compose_style(base_s, line_s)
+                let payload = gemini_tts_tool_core.build_single_voice_payload(a.text, prof.voice, model, eff_style) catch { e => fail CliError { message: e.message } }
+                let out_p = expand_home(a.output)
+                let res = execute_tts_request(model, payload, out_p, sr, .None, "", true, false)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "tts_multi_voice" => {
+                let a = call.decode<McpMultiVoiceArgs>()?
+                let sr = gemini_tts_tool_core.validate_sample_rate(a.sample_rate.to_u32()) catch { e => fail CliError { message: e.message } }
+                let model = gemini_tts_tool_core.validate_model(a.model) catch { e => fail CliError { message: e.message } }
+                let style: Option<str> = if a.style.is_empty() { Option.None } else { Option.Some(a.style) }
+                let payload = gemini_tts_tool_core.build_multi_voice_payload(gemini_tts_tool_core.MultiVoiceRequest {
+                    dialogue: a.dialogue,
+                    speaker1_voice: a.speaker1_voice,
+                    speaker2_voice: a.speaker2_voice,
+                    model: model.clone(),
+                    style: style,
+                }) catch { e => fail CliError { message: e.message } }
+                let out_p = expand_home(a.output)
+                let res = execute_tts_request(model, payload, out_p, sr, .None, "", true, false)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "tts_list_voices" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(cmd_list_voices(["--json"]).stdout.clone())
+            }
+            "tts_list_models" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(cmd_list_models(["--json"]).stdout.clone())
+            }
+            "tts_list_profiles" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                let out = cmd_list_profiles(["--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

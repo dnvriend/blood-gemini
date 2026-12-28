@@ -1,0 +1,237 @@
+namespace gemini_nano_banana_tool_core
+
+test "models and aliases resolve and reject unknown" {
+    assert version_line() == "gemini-nano-banana-tool, version 3.1.0"
+    assert resolve_model("gemini-nano-banana-2.1")? == "gemini-nano-banana-2.1"
+    assert resolve_model("2.1")? == "gemini-nano-banana-2.1"
+    assert resolve_model("lite")? == "gemini-3.1-flash-lite-image"
+    assert resolve_model("flash")? == "gemini-3.1-flash-image"
+    assert resolve_model("pro")? == "gemini-3-pro-image"
+    assert validate_batch_model("gemini-nano-banana-2.1")? == "gemini-nano-banana-2.1"
+
+    let bad_ok = try {
+        let _ = resolve_model("imagen-3.0")?
+        true
+    } catch {
+        gemini_core.GeminiError { .. } => false
+    }
+    assert !bad_ok
+}
+
+test "aspect ratios and resolutions enforce per-model allowlists" {
+    validate_aspect_ratio("16:9", .Some("gemini-3-pro-image"))?
+    validate_aspect_ratio("1:4", .Some("gemini-3.1-flash-image"))?
+    validate_aspect_ratio("8:1", .Some("gemini-nano-banana-2.1"))?
+
+    let pro_ext = try {
+        validate_aspect_ratio("1:4", .Some("gemini-3-pro-image"))?
+        true
+    } catch {
+        gemini_core.GeminiError { .. } => false
+    }
+    assert !pro_ext
+
+    let lite_ext = try {
+        validate_aspect_ratio("4:1", .Some("gemini-3.1-flash-lite-image"))?
+        true
+    } catch {
+        gemini_core.GeminiError { .. } => false
+    }
+    assert !lite_ext
+
+    validate_resolution(.Some("1K"), "gemini-3.1-flash-lite-image")?
+    validate_resolution(.Some("512"), "gemini-3.1-flash-image")?
+    validate_resolution(.Some("4K"), "gemini-nano-banana-2.1")?
+
+    let lite_2k = try {
+        validate_resolution(.Some("2K"), "gemini-3.1-flash-lite-image")?
+        true
+    } catch {
+        gemini_core.GeminiError { .. } => false
+    }
+    assert !lite_2k
+
+    let lower_k = try {
+        validate_resolution(.Some("2k"), "gemini-nano-banana-2.1")?
+        true
+    } catch {
+        gemini_core.GeminiError { .. } => false
+    }
+    assert !lower_k
+
+    assert format_resolution("16:9") == "1376x768"
+    assert format_resolution("1:1") == "1024x1024"
+}
+
+test "pricing and batch cost estimates match specification" {
+    assert estimate_token_cost("gemini-nano-banana-2.1", 1120u64) == 0.0336
+    assert estimate_token_cost("gemini-3.1-flash-image", 1120u64) == 0.0672
+    assert estimate_token_cost("gemini-3-pro-image", 1120u64) == 0.1344
+    assert estimate_batch_cost("gemini-nano-banana-2.1", 10u64, "1K") == 0.168
+    assert estimate_batch_cost("gemini-nano-banana-2.1", 1u64, "4K") == 0.0378
+    assert estimate_batch_cost("gemini-3-pro-image", 2u64, "4K") == 0.24
+}
+
+test "prompt templates detection and payload building" {
+    let all = all_prompt_templates()
+    assert all.len() == 14u64
+    assert get_prompt_template("photorealistic")?.name == "photorealistic"
+    assert detect_category("a comic strip with panels") == .Some("sequential-art")
+    assert detect_category("a photorealistic portrait shot") == .Some("photorealistic")
+    assert detect_category("minimalist clean logo text") is .Some(_)
+
+    let (payload, cat) = build_promptgen_payload("wizard cat", .Some("illustration"), .None, .Some("watercolor"))?
+    assert cat.is_none()
+    assert payload.contains("wizard cat")
+    assert payload.contains("watercolor")
+    assert payload.contains("\"maxOutputTokens\":500")
+
+    let fake_resp = std.json.Value.parse("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"A vibrant kawaii wizard cat\"}]}}],\"usageMetadata\":{\"totalTokenCount\":200}}")?
+    let res = extract_promptgen_response(fake_resp, "wizard cat", .Some("illustration"), .None, .Some("watercolor"), DEFAULT_PROMPTGEN_MODEL)?
+    assert res.prompt == "A vibrant kawaii wizard cat"
+    assert res.tokens_used == 200u64
+    let analysis = format_promptgen_analysis(res)
+    assert analysis.contains("Prompt Generation Analysis")
+    assert analysis.contains("A vibrant kawaii wizard cat")
+}
+
+test "generate and edit payloads handle search thinking and warnings" {
+    let ref_img = InlineImagePart { mime_type: "image/png", data_b64: "AAAA" }
+    let (gen_json, gen_warn) = build_generate_payload(GeneratePayloadInput {
+        prompt: "Weather in Amsterdam",
+        model: "gemini-nano-banana-2.1",
+        aspect_ratio: "16:9",
+        resolution: .Some("2K"),
+        thinking_level: .Some("HIGH"),
+        include_thoughts: true,
+        use_search: true,
+        use_image_search: true,
+        ref_images: [ref_img],
+        prompt_first: false,
+    })
+    assert gen_warn.is_empty()
+    assert gen_json.contains("\"responseModalities\":[\"TEXT\",\"IMAGE\"]")
+    assert gen_json.contains("\"aspectRatio\":\"16:9\"")
+    assert gen_json.contains("\"imageSize\":\"2K\"")
+    assert gen_json.contains("\"thinkingLevel\":\"HIGH\"")
+    assert gen_json.contains("\"imageSearch\":{}")
+
+    // Lite warns and drops search + thinking
+    let (lite_json, lite_warn) = build_generate_payload(GeneratePayloadInput {
+        prompt: "Fast cat",
+        model: "gemini-3.1-flash-lite-image",
+        thinking_level: .Some("HIGH"),
+        use_search: true,
+    })
+    assert lite_warn.len() == 2u64
+    assert !lite_json.contains("\"googleSearch\"")
+    assert !lite_json.contains("\"thinkingLevel\"")
+
+    // Pro falls back from image search to basic search
+    let (pro_json, pro_warn) = build_generate_payload(GeneratePayloadInput {
+        prompt: "Poster",
+        model: "gemini-3-pro-image",
+        use_image_search: true,
+    })
+    assert pro_warn.len() == 1u64
+    assert pro_json.contains("\"googleSearch\":{}")
+    assert !pro_json.contains("\"imageSearch\"")
+}
+
+test "response extractor and chat session roundtrip" {
+    let raw_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+    let b64 = gemini_core.encode_base64(raw_bytes)
+    let resp_str = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"thought\":true,\"text\":\"planning...\"},{\"thoughtSignature\":\"sig-123\",\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${b64}\"}},{\"text\":\"Here is your cat.\"}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"uri\":\"https://example.com\",\"title\":\"Example\"}}],\"imageSearchQueries\":[\"wizard cat\"]}}],\"usageMetadata\":{\"totalTokenCount\":1120}}"
+    let parsed = std.json.Value.parse(resp_str)?
+    let ext = extract_generate_response(parsed, "gemini-nano-banana-2.1", true)?
+    assert ext.image_bytes.len() == 4u64
+    assert ext.thought_count == 1u64
+    assert ext.thought_signature == .Some("sig-123")
+    assert ext.response_text == .Some("Here is your cat.")
+    assert ext.token_count == 1120u64
+    assert ext.estimated_cost_usd == 0.0336
+    assert ext.grounding.is_some()
+
+    let sess = ChatSession {
+        turns: [ChatTurn {
+            turn: 1u64,
+            prompt: "Draw a cat",
+            output_path: "turn_1.png",
+            response_text: .Some("Here is a cat"),
+            thought_signature: .Some("sig-123"),
+            timestamp: "2026-01-01T00:00:00Z",
+        }],
+        model: .Some("gemini-nano-banana-2.1"),
+        aspect_ratio: .Some("1:1"),
+    }
+    let ser = serialize_chat_session(sess)
+    let back = parse_chat_session(ser)?
+    assert back.turns.len() == 1u64
+    assert back.turns[0u64].thought_signature == .Some("sig-123")
+
+    let (chat_payload, _) = build_chat_payload(back.turns, .None, ChatPayloadInput {
+        prompt: "Add a hat",
+        model: "gemini-nano-banana-2.1",
+        aspect_ratio: "1:1",
+    })
+    assert chat_payload.contains("sig-123")
+    assert chat_payload.contains("Add a hat")
+}
+
+test "batch parsing jsonl and result decoding" {
+    let prompts_txt = "# comment\n\nA red barn\nA cat :: ref.png, style.jpg\n"
+    let parsed = parse_prompts_text(prompts_txt, "prompts.txt")?
+    assert parsed.len() == 2u64
+    assert parsed[0u64].prompt == "A red barn"
+    assert parsed[0u64].image_paths.is_empty()
+    assert parsed[1u64].prompt == "A cat"
+    assert parsed[1u64].image_paths.len() == 2u64
+
+    let line = build_batch_jsonl_line(1u64, "A red barn", [], "16:9", .Some("2K"))
+    assert line.contains("\"key\":\"001\"")
+    assert line.contains("\"aspect_ratio\":\"16:9\"")
+    assert line.contains("\"image_size\":\"2K\"")
+
+    let create_body = build_batch_create_payload("files/abc", "my-batch")
+    assert create_body.contains("\"fileName\":\"files/abc\"")
+    assert normalize_batch_state("BATCH_STATE_SUCCEEDED") == "JOB_STATE_SUCCEEDED"
+
+    let b64 = gemini_core.encode_base64([1u8, 2u8, 3u8])
+    let res_jsonl = "{\"key\":\"001\",\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${b64}\"}}]}}]}}\n{\"key\":\"002\",\"error\":{\"message\":\"blocked\"}}\nnot-json\n"
+    let items = parse_batch_results_jsonl(res_jsonl)
+    assert items.len() == 3u64
+    assert items[0u64].image_bytes.is_some()
+    assert items[1u64].error.is_some()
+    assert items[2u64].key == "?"
+}
+
+test "native image inspection and PNG/JPEG/WebP conversion" {
+    let pixels: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,   0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,   255u8, 255u8, 0u8, 255u8,
+    ]
+    let img = image.Image { w: 2u32, h: 2u32, pixels: move pixels }
+    let png_bytes = image.png_encode(img)?
+
+    let png_info = inspect_image_bytes(png_bytes)?
+    assert png_info.format == "png"
+    assert png_info.width == 2u32
+    assert png_info.height == 2u32
+
+    let (jpg_bytes, jpg_fmt) = convert_image_for_path(png_bytes, "out.jpg", 90u32)?
+    assert jpg_fmt == "jpeg"
+    let jpg_info = inspect_image_bytes(jpg_bytes)?
+    assert jpg_info.format == "jpeg"
+    assert jpg_info.width == 2u32
+
+    let (webp_bytes, webp_fmt) = convert_image_for_path(png_bytes, "out.webp", 90u32)?
+    assert webp_fmt == "webp"
+    let webp_info = inspect_image_bytes(webp_bytes)?
+    assert webp_info.format == "webp"
+    assert webp_info.width == 2u32
+
+    // Fast path: PNG -> PNG returns identical bytes
+    let (same_png, same_fmt) = convert_image_for_path(png_bytes, "out.png", 90u32)?
+    assert same_fmt == "png"
+    assert same_png.len() == png_bytes.len()
+}

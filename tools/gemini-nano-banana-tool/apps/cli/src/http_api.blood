@@ -1,0 +1,89 @@
+/// Nano-Banana-specific Gemini REST helpers (Batch API & Files download) built on `gemini_client`.
+namespace gemini_nano_banana_tool_cli
+
+const DOWNLOAD_BASE_URL_V1BETA: str = "https://generativelanguage.googleapis.com/download/v1beta"
+
+priv fn normalize_batch_rel_path(job_name: str) -> str {
+    if job_name.starts_with("batches/") {
+        return "/${job_name}"
+    }
+    "/batches/${job_name}"
+}
+
+priv fn normalize_file_id(file_name: str) -> str {
+    if file_name.starts_with("files/") {
+        return file_name[6u64..file_name.len()].clone()
+    }
+    file_name.clone()
+}
+
+pub struct BatchCreateSpec {
+    pub model: str
+    pub file_name: str
+    pub display_name: str
+}
+
+pub fn batch_create_job(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    spec: BatchCreateSpec,
+) -> gemini_nano_banana_tool_core.BatchJobInfo needs { http.Client } fails { gemini_core.GeminiError } {
+    let payload = gemini_nano_banana_tool_core.build_batch_create_payload(spec.file_name, spec.display_name)
+    let resp = gemini_client.post_json(config, api_key, "/models/${spec.model}:batchGenerateContent", payload)?
+    gemini_nano_banana_tool_core.parse_batch_job(resp)
+}
+
+pub fn batch_get_job(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    job_name: str,
+) -> gemini_nano_banana_tool_core.BatchJobInfo needs { http.Client } fails { gemini_core.GeminiError } {
+    let rel = normalize_batch_rel_path(job_name)
+    let resp = gemini_client.get_json(config, api_key, rel)?
+    gemini_nano_banana_tool_core.parse_batch_job(resp)
+}
+
+pub fn batch_list_jobs(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+) -> Vec<gemini_nano_banana_tool_core.BatchJobInfo> needs { http.Client } fails { gemini_core.GeminiError } {
+    let resp = gemini_client.get_json(config, api_key, "/batches")?
+    gemini_nano_banana_tool_core.parse_batch_list(resp)
+}
+
+pub fn batch_cancel_job(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    job_name: str,
+) -> gemini_nano_banana_tool_core.BatchJobInfo needs { http.Client } fails { gemini_core.GeminiError } {
+    let rel = normalize_batch_rel_path(job_name)
+    let _ = gemini_client.post_json(config, api_key, "${rel}:cancel", "{}")?
+    batch_get_job(config, api_key, job_name)?
+}
+
+pub fn batch_delete_job(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    job_name: str,
+) needs { http.Client } fails { gemini_core.GeminiError } {
+    let rel = normalize_batch_rel_path(job_name)
+    let _ = gemini_client.delete_json(config, api_key, rel)?
+}
+
+pub fn download_file_bytes(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    file_name: str,
+) -> Vec<u8> needs { http.Client } fails { gemini_core.GeminiError } {
+    let fid = normalize_file_id(file_name)
+    let url = "${DOWNLOAD_BASE_URL_V1BETA}/files/${fid}:download?alt=media"
+    let req = gemini_client.build_get_request(config, api_key, url)?
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError { kind: .Transport, message: "Download ${url} failed: ${e}" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let body = std.text.from_utf8_slice(resp.body) ?? ""
+        fail gemini_core.GeminiError.from_status(resp.status, url, body)
+    }
+    resp.body
+}

@@ -1,0 +1,157 @@
+/// Native Blood image inspection, MIME detection, and PNG/JPEG/WebP conversion (zero Pillow).
+namespace gemini_nano_banana_tool_core
+
+pub struct ImageInfo {
+    pub format: str
+    pub mime_type: str
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub has_alpha: bool
+    pub bytes: u64
+}
+
+pub fn format_name(fmt: image.Format) -> str {
+    match fmt {
+        .Png => "png",
+        .Jpeg => "jpeg",
+        .Webp => "webp",
+        .Gif => "gif",
+        .Bmp => "bmp",
+        .Qoi => "qoi",
+        .Ppm => "ppm",
+    }
+}
+
+pub fn format_mime(fmt: image.Format) -> str {
+    match fmt {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Webp => "image/webp",
+        .Gif => "image/gif",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+    }
+}
+
+pub fn inspect_image_bytes(raw: [u8]) -> ImageInfo fails { gemini_core.GeminiError } {
+    let header = match image.probe(raw, image.Caps.default()) {
+        .Some(h) => h,
+        .None => fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Unable to decode image header (unsupported or corrupted image bytes)",
+        },
+    }
+    ImageInfo {
+        format: format_name(header.format),
+        mime_type: format_mime(header.format),
+        width: header.w,
+        height: header.h,
+        channels: header.channels,
+        has_alpha: header.has_alpha,
+        bytes: raw.len(),
+    }
+}
+
+pub fn detect_image_mime(path: str, raw: [u8]) -> str {
+    if image.probe(raw, image.Caps.default()) is .Some(h) {
+        return format_mime(h.format)
+    }
+    let ext = gemini_core.file_extension(path)
+    gemini_core.image_mime_for_ext(ext) ?? "image/jpeg"
+}
+
+pub fn target_format_for_path(path: str) -> Option<image.Format> {
+    let ext = gemini_core.file_extension(path)
+    if ext == ".png" { return .Some(.Png) }
+    if ext == ".jpg" || ext == ".jpeg" { return .Some(.Jpeg) }
+    if ext == ".webp" { return .Some(.Webp) }
+    if ext == ".gif" { return .Some(.Gif) }
+    if ext == ".bmp" { return .Some(.Bmp) }
+    .None
+}
+
+/// Convert image bytes to match the target output extension using Blood's native `image` package.
+/// If the image already matches the target format (or extension has no known encoder), returns raw bytes unchanged.
+pub fn convert_image_for_path(
+    raw: [u8],
+    output_path: str,
+    jpeg_quality: u32,
+) -> (Vec<u8>, str) fails { gemini_core.GeminiError } {
+    let target_opt = target_format_for_path(output_path)
+    let probed = image.probe(raw, image.Caps.default())
+    let target = match target_opt {
+        .Some(tf) => tf,
+        .None => {
+            let fmt = match probed { .Some(h) => format_name(h.format), .None => "binary" }
+            return (copy_bytes(raw), fmt)
+        }
+    }
+    if probed is .Some(h) {
+        if h.format == target {
+            return (copy_bytes(raw), format_name(target))
+        }
+    }
+    let decoded = image.decode(raw, image.Caps.default()) catch {
+        e => fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Failed to decode image for conversion to ${format_name(target)}: ${e}",
+        }
+    }
+    let encoded = match target {
+        .Png => image.png_encode(decoded) catch {
+            e => fail gemini_core.GeminiError { kind: .Io, message: "PNG encode failed: ${e}" }
+        },
+        .Jpeg => {
+            let q = if jpeg_quality < 1u32 { 92u32 } else if jpeg_quality > 100u32 { 100u32 } else { jpeg_quality }
+            let flat = image.flatten_rgba(decoded, 0xFFFFFFu32) catch {
+                e => fail gemini_core.GeminiError { kind: .Io, message: "JPEG RGBA flatten failed: ${e}" }
+            }
+            image.jpeg_encode_420(flat, q) catch {
+                e => fail gemini_core.GeminiError { kind: .Io, message: "JPEG encode failed: ${e}" }
+            }
+        }
+        .Webp => image.webp_encode(decoded) catch {
+            e => fail gemini_core.GeminiError { kind: .Io, message: "WebP encode failed: ${e}" }
+        },
+        .Gif => image.gif_encode(decoded) catch {
+            e => fail gemini_core.GeminiError { kind: .Io, message: "GIF encode failed: ${e}" }
+        },
+        .Bmp => image.bmp_encode(decoded) catch {
+            e => fail gemini_core.GeminiError { kind: .Io, message: "BMP encode failed: ${e}" }
+        },
+        _ => copy_bytes(raw),
+    }
+    (encoded, format_name(target))
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_image_info_text(path: str, info: ImageInfo) -> str {
+    let alpha_s = if info.has_alpha { "yes" } else { "no" }
+    let bytes_s = gemini_core.format_commas_u64(info.bytes)
+    "File: ${path}\nFormat: ${info.format} (${info.mime_type})\nDimensions: ${info.width}x${info.height}\nChannels: ${info.channels} (alpha: ${alpha_s})\nSize: ${bytes_s} bytes"
+}
+
+pub fn format_image_info_json(path: str, info: ImageInfo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"path\":")
+    gemini_core.push_json_str(mut b, path)
+    b.push_str(",\"format\":")
+    gemini_core.push_json_str(mut b, info.format)
+    b.push_str(",\"mime_type\":")
+    gemini_core.push_json_str(mut b, info.mime_type)
+    b.push_str(",\"width\":${info.width},\"height\":${info.height},\"channels\":${info.channels},\"has_alpha\":")
+    b.push_str(if info.has_alpha { "true" } else { "false" })
+    b.push_str(",\"bytes\":${info.bytes}}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}

@@ -1,0 +1,148 @@
+namespace gemini_nano_banana_tool_cli
+
+priv fn make_tiny_png_b64() -> str {
+    // 1x1 red RGBA PNG (69 bytes, valid CRC/zlib)
+    let raw: Vec<u8> = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 6u8, 0u8, 0u8, 0u8,
+        31u8, 21u8, 196u8, 137u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 68u8, 65u8, 84u8,
+        120u8, 156u8, 99u8, 248u8, 207u8, 192u8, 240u8, 31u8, 0u8, 5u8, 0u8, 1u8, 255u8,
+        137u8, 153u8, 61u8, 29u8,
+        0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    gemini_core.encode_base64(raw)
+}
+
+test "cli discovery commands version help guide models ratios templates completion" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-nano-banana-tool, version 3.1.0"
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("gemini-nano-banana-2.1")
+
+        let m = dispatch_cli(["list-models"])?
+        assert m.stdout.contains("gemini-nano-banana-2.1 (default)")
+        assert m.stdout.contains("gemini-3.1-flash-lite-image")
+
+        let mj = dispatch_cli(["models", "--json"])?
+        assert mj.stdout.contains("\"default_model\": \"gemini-nano-banana-2.1\"")
+
+        let r = dispatch_cli(["list-aspect-ratios", "--model", "gemini-3-pro-image"])?
+        assert r.stdout.contains("16:9")
+        assert !r.stdout.contains("1:4")
+
+        let tpl = dispatch_cli(["promptgen", "--list-templates"])?
+        assert tpl.stdout.contains("photorealistic")
+        assert tpl.stdout.contains("character-360")
+
+        let comp = dispatch_cli(["completion", "zsh"])?
+        assert comp.stdout.contains("#compdef gemini-nano-banana-tool")
+    }
+}
+
+test "cli dry-run generate edit chat and batch submit" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gnb-dry-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let gen = dispatch_cli([
+            "generate", "A wizard cat", "-o", "cat.png",
+            "-a", "16:9", "-r", "2K", "--search", "--image-search", "--thinking-level", "high", "--dry-run",
+        ])?
+        assert gen.stdout.contains("\"aspectRatio\": \"16:9\"")
+        assert gen.stdout.contains("\"imageSize\": \"2K\"")
+        assert gen.stdout.contains("\"imageSearch\"")
+
+        let prompts_p = std.path.join(tmp.path(), "prompts.txt")
+        std.sys.Fs.write(prompts_p, std.bytes.of_str("# test\nA red barn\nA blue moon\n"))?
+        let bdry = dispatch_cli(["batch", "submit", "-f", prompts_p, "-r", "4K", "-a", "16:9", "-n", "pack", "--dry-run"])?
+        assert bdry.stdout.contains("\"dry_run\": true")
+        assert bdry.stdout.contains("\"request_count\": 2")
+        assert bdry.stdout.contains("\"estimated_cost_usd\": 0.0756")
+    }
+}
+
+test "cli stubbed generate edit chat promptgen and native image conversion + info" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gnb-stub-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let png_b64 = make_tiny_png_b64()
+        let img_reply = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"thoughtSignature\":\"sig-a\",\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${png_b64}\"}},{\"text\":\"Done!\"}]}}],\"usageMetadata\":{\"totalTokenCount\":1120}}"
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-nano-banana-2.1:generateContent", 200u16, img_reply)
+
+        let pg_reply = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"A photorealistic wizard cat in golden light\"}]}}],\"usageMetadata\":{\"totalTokenCount\":150}}"
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-3.5-flash:generateContent", 200u16, pg_reply)
+
+        // 1. Generate PNG with --promptgen
+        let out_png = std.path.join(tmp.path(), "cat.png")
+        let res = dispatch_cli([
+            "generate", "wizard cat", "-o", out_png.clone(),
+            "--promptgen", "--promptgen-template", "photorealistic",
+            "--api-key", "test-key",
+        ])?
+        assert res.stdout.contains("\"enabled\": true")
+        assert res.stdout.contains("\"estimated_cost_usd\": 0.0336")
+
+        // 2. Inspect generated PNG natively with `info`
+        let info_png = dispatch_cli(["info", out_png.clone(), "--json"])?
+        assert info_png.stdout.contains("\"format\": \"png\"")
+        assert info_png.stdout.contains("\"width\": 1")
+
+        // 3. Edit PNG -> auto-convert output natively to WebP!
+        let out_webp = std.path.join(tmp.path(), "cat_edit.webp")
+        let ed = dispatch_cli(["edit", "Add sunglasses", "-i", out_png.clone(), "-o", out_webp.clone(), "--api-key", "test-key"])?
+        assert ed.stdout.contains("\"operation\": \"edit\"")
+        let info_webp = dispatch_cli(["info", out_webp, "--json"])?
+        assert info_webp.stdout.contains("\"format\": \"webp\"")
+
+        // 4. Multi-turn chat session
+        let sess_p = std.path.join(tmp.path(), "chat.json")
+        let c1 = dispatch_cli(["chat", "Draw a cat", "-o", tmp.path(), "--session", sess_p.clone(), "--api-key", "test-key"])?
+        assert c1.stdout.contains("\"turn_number\": 1")
+        let c2 = dispatch_cli(["chat", "Add a hat", "-o", tmp.path(), "--session", sess_p, "--api-key", "test-key"])?
+        assert c2.stdout.contains("\"turn_number\": 2")
+
+        // 5. Standalone promptgen --json
+        let pg = dispatch_cli(["promptgen", "wizard cat", "-t", "photorealistic", "--json", "--api-key", "test-key"])?
+        assert pg.stdout.contains("A photorealistic wizard cat in golden light")
+    }
+}
+
+test "cli stubbed batch status list results cancel and delete" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gnb-batch-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let job_json = "{\"name\":\"batches/123\",\"metadata\":{\"displayName\":\"pack\",\"state\":\"BATCH_STATE_SUCCEEDED\",\"createTime\":\"2026-01-01T00:00:00Z\",\"updateTime\":\"2026-01-01T00:05:00Z\",\"batchStats\":{\"requestCount\":\"1\"},\"output\":{\"responsesFile\":\"files/res1\"}}}"
+        http.ClientStubCtrl.on_get("/v1beta/batches/123", 200u16, job_json)
+        http.ClientStubCtrl.on_get("/v1beta/batches", 200u16, "{\"operations\":[${job_json}]}")
+        http.ClientStubCtrl.on_post("/v1beta/batches/123:cancel", 200u16, "{}")
+        http.ClientStubCtrl.on_delete("/v1beta/batches/123", 200u16, "{}")
+
+        let png_b64 = make_tiny_png_b64()
+        let dl_jsonl = "{\"key\":\"001\",\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${png_b64}\"}}]}}]}}\n"
+        http.ClientStubCtrl.on_get("/download/v1beta/files/res1:download", 200u16, dl_jsonl)
+
+        let st = dispatch_cli(["batch", "status", "batches/123", "--api-key", "k"])?
+        assert st.stdout.contains("\"state\": \"JOB_STATE_SUCCEEDED\"")
+
+        let ls = dispatch_cli(["batch", "list", "--api-key", "k"])?
+        assert ls.stdout.contains("\"job_name\":\"batches/123\"")
+
+        let out_dir = std.path.join(tmp.path(), "out")
+        let res = dispatch_cli(["batch", "results", "batches/123", "-o", out_dir.clone(), "--api-key", "k"])?
+        assert res.stdout.contains("\"saved\": 1")
+        let img001 = std.path.join(out_dir, "001.png")
+        assert std.sys.Fs.exists(img001)?
+
+        let can = dispatch_cli(["batch", "cancel", "batches/123", "--api-key", "k"])?
+        assert can.stdout.contains("\"job_name\": \"batches/123\"")
+
+        let del = dispatch_cli(["batch", "delete", "batches/123", "--api-key", "k"])?
+        assert del.stdout.contains("\"deleted\": true")
+    }
+}

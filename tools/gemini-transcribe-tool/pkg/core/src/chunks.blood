@@ -1,0 +1,140 @@
+/// Pure chunk planning, ffprobe duration parsing, and overlap deduplication.
+namespace gemini_transcribe_tool_core
+
+pub fn effective_max_chunk_seconds(
+    options: TranscribeOptions,
+    max_chunk_minutes: Option<f64>,
+) -> f64 {
+    if max_chunk_minutes is .Some(m) {
+        return m * 60.0
+    }
+    let feature_mode = options.diarization || options.timestamps || options.mode == .Smart
+    if feature_mode { FEATURE_MAX_CHUNK_SECONDS } else { DEFAULT_MAX_CHUNK_SECONDS }
+}
+
+pub fn plan_chunks(duration: f64, max_len: f64, overlap: f64) -> Vec<Chunk> fails { gemini_core.GeminiError } {
+    if duration <= 0.0 {
+        fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "audio duration must be positive, got ${duration}",
+        }
+    }
+    if max_len <= 0.0 {
+        fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "chunk length must be positive, got ${max_len}",
+        }
+    }
+    if overlap < 0.0 {
+        fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "overlap must be non-negative, got ${overlap}",
+        }
+    }
+    let half = max_len / 2.0
+    let eff_overlap = if overlap < half { overlap } else { half }
+    let chunks: Vec<Chunk> = []
+    let start = 0.0
+    while true {
+        let cand = start + max_len
+        let end = if cand < duration { cand } else { duration }
+        chunks.push(Chunk { start: start, end: end })
+        if end >= duration { break }
+        start = end - eff_overlap
+    }
+    chunks
+}
+
+pub fn parse_ffprobe_duration(stdout_json: str, path: str) -> f64 fails { gemini_core.GeminiError } {
+    let parsed = std.json.Value.parse(stdout_json) catch {
+        _ => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "could not determine duration of ${path}",
+        }
+    }
+    let fmt = match parsed.get_view("format") {
+        .Some(v) => v,
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "could not determine duration of ${path}",
+        },
+    }
+    let dur_val = match fmt.get_view("duration") {
+        .Some(v) => v,
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "could not determine duration of ${path}",
+        },
+    }
+    if dur_val.as_f64() is .Some(n) {
+        return n
+    }
+    if dur_val.as_str() is .Some(s) {
+        let parsed_f = std.num.parse_f64(s.trim()) catch {
+            _ => fail gemini_core.GeminiError {
+                kind: .Protocol,
+                message: "could not determine duration of ${path}",
+            }
+        }
+        return parsed_f
+    }
+    fail gemini_core.GeminiError {
+        kind: .Protocol,
+        message: "could not determine duration of ${path}",
+    }
+}
+
+pub fn shift_words(words: [Word], offset: f64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i]
+        let s: Option<f64> = match w.start {
+            .Some(v) => .Some(v + offset),
+            .None => .None,
+        }
+        let e: Option<f64> = match w.end {
+            .Some(v) => .Some(v + offset),
+            .None => .None,
+        }
+        let spk: Option<str> = match w.speaker {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        out.push(Word { text: w.text.clone(), start: s, end: e, speaker: spk })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn dedupe_overlap(all_words: [Vec<Word>], chunks: [Chunk]) -> Vec<Word> {
+    let merged: Vec<Word> = []
+    let i: u64 = 0u64
+    while i < chunks.len() && i < all_words.len() {
+        let chunk = chunks[i]
+        let shifted = shift_words(all_words[i], chunk.start)
+        if i == 0u64 {
+            let j: u64 = 0u64
+            while j < shifted.len() {
+                merged.push(shifted[j].clone())
+                j = j + 1u64
+            }
+        } else {
+            let prev_end = chunks[i - 1u64].end
+            let j: u64 = 0u64
+            while j < shifted.len() {
+                let w = shifted[j]
+                let keep = match w.start {
+                    .Some(sv) => sv >= prev_end,
+                    .None => true,
+                }
+                if keep {
+                    merged.push(w.clone())
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    merged
+}

@@ -1,0 +1,412 @@
+/// Shared CLI argument parsing, multimodal input collection, and help/guide text.
+namespace gemini_decision_tool_cli
+
+pub struct InputFlags {
+    pub text: Option<str> = .None
+    pub text_files: Vec<str> = []
+    pub use_stdin: bool = false
+    pub images: Vec<str> = []
+    pub audios: Vec<str> = []
+    pub videos: Vec<str> = []
+    pub pdfs: Vec<str> = []
+    pub resolution: Option<gemini_decision_tool_core.MediaResolution> = .None
+    pub upload: bool = false
+    pub api_key: Option<str> = .None
+    pub prep: ImagePrepOptions = ImagePrepOptions {}
+}
+
+pub struct DecideFlags {
+    pub positionals: Vec<str> = []
+    pub input: InputFlags = InputFlags {}
+    pub key: str = "decision"
+    pub true_desc: Option<str> = .None
+    pub false_desc: Option<str> = .None
+    pub options: Vec<str> = []
+    pub levels: Vec<str> = []
+    pub expect: Vec<str> = []
+    pub threshold: Option<f64> = .None
+    pub max_prob: Option<f64> = .None
+    pub min_score: Option<f64> = .None
+    pub max_score: Option<f64> = .None
+    pub min_confidence: Option<f64> = .None
+    pub model: Option<gemini_decision_tool_core.Model> = .None
+    pub hook_format: Option<str> = .None
+    pub csv_file: Option<str> = .None
+    pub id_column: Option<str> = .None
+    pub jsonl_file: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub concurrency: u64 = 8u64
+    pub only_flagged: bool = false
+    pub value_only: bool = false
+    pub json_output: bool = false
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn next_arg_val(args: [str], mut i: u64, flag: str) -> str fails { ApiError } {
+    if i + 1u64 >= args.len() {
+        fail ApiError { message: "option '${flag}' requires a value" }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn parse_f64_opt(raw: str, flag: str) -> f64 fails { ApiError } {
+    std.num.parse_f64(raw) catch {
+        _ => fail ApiError { message: "invalid number '${raw}' for ${flag}" }
+    }
+}
+
+priv fn parse_u64_opt(raw: str, flag: str) -> u64 fails { ApiError } {
+    std.num.parse_u64(raw) catch {
+        _ => fail ApiError { message: "invalid integer '${raw}' for ${flag}" }
+    }
+}
+
+/// Split `--flag=value` into `("--flag", Some("value"))`, else `(arg, None)`.
+priv fn split_eq_flag(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_opt_val(args: [str], mut i: u64, flag: str, inline_val: Option<str>) -> str fails { ApiError } {
+    match inline_val {
+        .Some(v) => v.clone(),
+        .None => next_arg_val(args, mut i, flag)?,
+    }
+}
+
+pub fn parse_decide_flags(args: [str]) -> DecideFlags fails { ApiError } {
+    let f = DecideFlags {}
+    let i: u64 = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let raw = args[i]
+        if after_dd {
+            f.positionals.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        if raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "--help" || raw == "-h" {
+            f.show_help = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "-v" || raw == "-vv" || raw == "-vvv" || raw == "--verbose" || raw == "--telemetry" {
+            i = i + 1u64
+            continue
+        }
+        if raw == "--stdin" { f.input.use_stdin = true; i = i + 1u64; continue }
+        if raw == "--upload" { f.input.upload = true; i = i + 1u64; continue }
+        if raw == "--only-flagged" { f.only_flagged = true; i = i + 1u64; continue }
+        if raw == "--value-only" || raw == "-q" { f.value_only = true; i = i + 1u64; continue }
+        if raw == "--json" { f.json_output = true; i = i + 1u64; continue }
+        if raw == "--dry-run" { f.dry_run = true; i = i + 1u64; continue }
+
+        let (flag, inline_val) = split_eq_flag(raw)
+        if flag == "--format" {
+            let v = take_opt_val(args, mut i, flag, inline_val)?
+            if v == "json" { f.json_output = true }
+            else if v != "text" { fail ApiError { message: "unsupported --format '${v}' (expected text or json)" } }
+        } else if flag == "--key" || flag == "-k" {
+            f.key = take_opt_val(args, mut i, flag, inline_val)?
+        } else if flag == "--true-desc" {
+            f.true_desc = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--false-desc" {
+            f.false_desc = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--option" || flag == "-o" {
+            f.options.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--level" || flag == "-l" {
+            f.levels.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--expect" {
+            f.expect.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--input" || flag == "-i" {
+            f.input.text = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--file" || flag == "-f" {
+            f.input.text_files.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--image" {
+            f.input.images.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--audio" {
+            f.input.audios.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--video" {
+            f.input.videos.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--pdf" {
+            f.input.pdfs.push(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--resolution" || flag == "-r" {
+            let v = take_opt_val(args, mut i, flag, inline_val)?
+            let parsed = gemini_decision_tool_core.MediaResolution.parse(v) catch {
+                e => fail ApiError { message: e.message }
+            }
+            f.input.resolution = .Some(parsed)
+        } else if flag == "--max-dim" {
+            let v = parse_u64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?
+            f.input.prep.max_dim = v.to_u32()
+        } else if flag == "--jpeg-quality" {
+            let v = parse_u64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?
+            if v < 1u64 || v > 100u64 {
+                fail ApiError { message: "--jpeg-quality must be between 1 and 100" }
+            }
+            f.input.prep.jpeg_quality = v.to_u32()
+        } else if flag == "--bg" {
+            let v = take_opt_val(args, mut i, flag, inline_val)?
+            let rgb = gemini_decision_tool_core.parse_hex_rgb(v) catch {
+                e => fail ApiError { message: e.message }
+            }
+            f.input.prep.bg_rgb = rgb
+        } else if flag == "--threshold" {
+            f.threshold = .Some(parse_f64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?)
+        } else if flag == "--max-prob" {
+            f.max_prob = .Some(parse_f64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?)
+        } else if flag == "--min-score" {
+            f.min_score = .Some(parse_f64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?)
+        } else if flag == "--max-score" {
+            f.max_score = .Some(parse_f64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?)
+        } else if flag == "--min-confidence" {
+            f.min_confidence = .Some(parse_f64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?)
+        } else if flag == "--model" || flag == "-m" {
+            let v = take_opt_val(args, mut i, flag, inline_val)?
+            let parsed = gemini_decision_tool_core.Model.parse(v) catch {
+                e => fail ApiError { message: e.message }
+            }
+            f.model = .Some(parsed)
+        } else if flag == "--api-key" {
+            f.input.api_key = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--hook-format" {
+            f.hook_format = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--csv" {
+            f.csv_file = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--id-column" {
+            f.id_column = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--jsonl" {
+            f.jsonl_file = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--kind" {
+            f.kind = .Some(take_opt_val(args, mut i, flag, inline_val)?)
+        } else if flag == "--concurrency" || flag == "-c" {
+            let v = parse_u64_opt(take_opt_val(args, mut i, flag, inline_val)?, flag)?
+            if v < 1u64 || v > 64u64 {
+                fail ApiError { message: "--concurrency must be between 1 and 64" }
+            }
+            f.concurrency = v
+        } else if raw.starts_with("-") && raw != "-" {
+            fail ApiError { message: "unknown option: ${raw}" }
+        } else {
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub fn has_any_cli_input(inp: InputFlags) -> bool {
+    inp.text.is_some()
+        || !inp.text_files.is_empty()
+        || inp.use_stdin
+        || !inp.images.is_empty()
+        || !inp.audios.is_empty()
+        || !inp.videos.is_empty()
+        || !inp.pdfs.is_empty()
+}
+
+priv fn append_media_kind_blocks(
+    kind: str,
+    sources: [str],
+    inp: InputFlags,
+    mut blocks: Vec<str>,
+) needs { http.Client, std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let i: u64 = 0u64
+    while i < sources.len() {
+        let (lbl, src) = gemini_decision_tool_core.parse_labeled_source(sources[i])
+        if lbl is .Some(label) {
+            let prefix = if blocks.is_empty() { "" } else { "\n" }
+            blocks.push(gemini_decision_tool_core.text_part_json("${prefix}${label}:\n"))
+        }
+        let blk = build_media_block_json(
+            kind,
+            src,
+            inp.resolution,
+            inp.upload,
+            inp.api_key,
+            inp.prep,
+        )?
+        blocks.push(blk)
+        i = i + 1u64
+    }
+}
+
+pub fn collect_inputs_json(inp: InputFlags, allow_auto_stdin: bool) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let has_other = inp.text.is_some()
+        || !inp.text_files.is_empty()
+        || !inp.images.is_empty()
+        || !inp.audios.is_empty()
+        || !inp.videos.is_empty()
+        || !inp.pdfs.is_empty()
+    let stdin_text: Option<str> = if allow_auto_stdin || inp.use_stdin {
+        maybe_read_stdin(inp.use_stdin, has_other)?
+    } else {
+        Option.None
+    }
+
+    let text_parts: Vec<str> = []
+    if inp.text is .Some(t) {
+        if !t.is_empty() { text_parts.push(t.clone()) }
+    }
+    if stdin_text is .Some(st) {
+        if !st.is_empty() { text_parts.push(st) }
+    }
+    let fi: u64 = 0u64
+    while fi < inp.text_files.len() {
+        let (lbl, target) = gemini_decision_tool_core.parse_labeled_source(inp.text_files[fi])
+        if !path_is_file(target) {
+            fail ApiError { message: "text file not found: ${target}" }
+        }
+        let content = read_text_or_err(target, "text file")?
+        match lbl {
+            .Some(l) => text_parts.push("${l}:\n${content}"),
+            .None => text_parts.push(content),
+        }
+        fi = fi + 1u64
+    }
+
+    let has_media = !inp.images.is_empty() || !inp.audios.is_empty() || !inp.videos.is_empty() || !inp.pdfs.is_empty()
+    if !has_media {
+        return gemini_decision_tool_core.json_quote(std.text.join(text_parts, "\n\n"))
+    }
+
+    let blocks: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < text_parts.len() {
+        blocks.push(gemini_decision_tool_core.text_part_json(text_parts[ti]))
+        ti = ti + 1u64
+    }
+    append_media_kind_blocks("image", inp.images, inp, mut blocks)?
+    append_media_kind_blocks("audio", inp.audios, inp, mut blocks)?
+    append_media_kind_blocks("video", inp.videos, inp, mut blocks)?
+    append_media_kind_blocks("document", inp.pdfs, inp, mut blocks)?
+    gemini_decision_tool_core.blocks_array_json(blocks)
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-decision-tool (native Blood CLI + MCP server for Gemini Decisions API v2.0)
+
+Usage:
+  gemini-decision-tool <command> [options]
+
+Commands:
+  decide   Evaluate noul, choice, score, JSON specs, policy gates, or concurrent batches
+  policy   List and inspect built-in and local decision policy packs
+  pricing  Estimate Gemini Decisions API costs offline ($0.10/1M input, $0 output)
+  guide    Print 1-screen agent cheat sheet (exit codes, policies, resize, MCP tools)
+  mcp      Run native stdio MCP server with a warm HTTP/TLS connection pool
+
+Global flags:
+  --json       Emit structured JSON output (and JSON errors on failure)
+  --version    Show version and exit
+  --help, -h   Show help and exit
+
+Examples:
+  echo "aws s3 ls" | gemini-decision-tool decide gate shell-readonly
+  gemini-decision-tool decide noul "Is this read-only?" --input "git status" --threshold 0.9 -q
+  gemini-decision-tool decide gate blender-ref-compare --image "Reference=ref.png" --image "Candidate=render.png" --max-dim 1024 --resolution high
+  gemini-decision-tool decide batch git-diff "scripts/*.sh" --concurrency 16 --only-flagged
+
+Run 'gemini-decision-tool guide' for the full agent cheat sheet.
+"""
+}
+
+pub fn decide_help_text() -> str {
+    """
+Usage: gemini-decision-tool decide <subcommand> [options]
+
+Subcommands:
+  noul <instructions>      Calibrated yes/no probability (--threshold, --max-prob, --min-confidence)
+  choice <instructions>    Multiple-choice routing (-o key=desc, --expect, --min-confidence)
+  score <instructions>     Ordered rubric scoring (-l level, --min-score, --max-score, --min-confidence)
+  run <spec.json|->        Evaluate 1-1,000 mixed questions from a JSON spec file
+  gate <policy>            Run a built-in/local policy pack (--hook-format claude)
+  batch <policy> [globs]   Concurrent scan over files/globs, --csv, or --jsonl (--concurrency N)
+
+Common input & image flags:
+  -i, --input TEXT         Inline text input (or pipe stdin / pass --stdin)
+  -f, --file [Label=]PATH  UTF-8 text file (repeatable)
+  --image [Label=]SRC      Image path/URL (repeatable); also --audio, --video, --pdf
+  -r, --resolution LEVEL   low | medium | high | ultra_high (images only)
+  --max-dim PX             Native Lanczos downscale + JPEG 4:2:0 encode (e.g. 1024 to prevent HTTP 413)
+  --jpeg-quality 1..100    JPEG quality when --max-dim is set (default 84)
+  --bg #RRGGBB             RGBA flatten background when --max-dim is set (default #ffffff; e.g. #554b42)
+  --upload                 Upload local media via Gemini Files API instead of inline base64
+  -m, --model MODEL        gemini-decision-2 (default) or gemini-decision-1
+  -q, --value-only         Print only scalar probability / choice / score
+  --json / --dry-run       Emit JSON response / print request JSON without calling API
+
+Exit codes (gates & batch): 0=PASS, 2=FAIL/BLOCK, 3=ESCALATE, 1=ERROR
+"""
+}
+
+pub fn policy_help_text() -> str {
+    """
+Usage: gemini-decision-tool policy <list|show> [options]
+
+Subcommands:
+  list          List built-in and local policy packs (.decisions/*.json, ~/.config/gemini-decision-tool/policies/*.json)
+  show <name>   Print full JSON definition of a policy pack
+"""
+}
+
+pub fn pricing_help_text() -> str {
+    """
+Usage: gemini-decision-tool pricing <cost|rates> [options]
+
+Subcommands:
+  cost   Estimate USD cost offline (-t/--tokens N, -n/--requests N, -m/--model MODEL)
+  rates  Show Gemini Decisions API rate card
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-decision-tool — Agent Cheat Sheet
+========================================
+Endpoint : POST https://generativelanguage.googleapis.com/v1beta/decisions
+Models   : gemini-decision-2 (default), gemini-decision-1 ($0.10/1M input, $0 output)
+Auth     : GEMINI_API_KEY env var or --api-key
+
+Exit-Code Contract (CI/CD, PreToolUse hooks, batch gates):
+  0 = PASS / allow
+  2 = FAIL / block (threshold breached with on_fail=block)
+  3 = ESCALATE (confidence < min_confidence or on_fail=escalate)
+  1 = ERROR (validation, missing file/key, network/API failure — fail-closed)
+
+Built-in Policy Packs (override in .decisions/<name>.json):
+  shell-readonly      Verify CLI command is read-only & non-destructive
+  terraform-plan      Gate Terraform plan for stateful destruction / IAM widening
+  git-diff            Check diff for secrets, auth bypass, high-risk changes
+  blender-ref-compare Compare labeled Reference vs Candidate 3D renders
+  narration-qa        Verify narration grounding vs dossier and anti-slop
+  video-flicker-qa    Gate rendered 3D .mp4 for Z-fighting or face flicker
+
+Native Image Resize (zero Pillow dependency):
+  Pass --max-dim 1024 --jpeg-quality 84 [--bg #554b42] to auto-flatten RGBA,
+  Lanczos-downscale longest edge to 1024 px, and encode JPEG 4:2:0 (<95 KB).
+
+Native Stdio MCP Server (warm TLS pool, ~108 ms/call):
+  Run 'gemini-decision-tool mcp' -> tools:
+    decide_noul, decide_choice, decide_score, decide_gate, policy_list, pricing_estimate
+"""
+}

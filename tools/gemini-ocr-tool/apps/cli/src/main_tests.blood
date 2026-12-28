@@ -1,0 +1,173 @@
+namespace gemini_ocr_tool_cli
+
+test "cli version help guide models presets and completions" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-ocr-tool, version 0.1.0"
+
+        let h = dispatch_cli(["--help"])?
+        assert h.stdout.contains("GLOB_PATTERN OUTPUT_FILE")
+        assert h.stdout.contains("--media-resolution")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("v1alpha")
+        assert g.stdout.contains("ocr_batch")
+
+        let m = dispatch_cli(["models", "--json"])?
+        assert m.stdout.contains("\"default_model\":\"gemini-3.8-flash\"")
+
+        let p = dispatch_cli(["presets", "--json"])?
+        assert p.stdout.contains("\"name\":\"handwriting\"")
+
+        let c = dispatch_cli(["completion", "zsh"])?
+        assert c.stdout.contains("#compdef gemini-ocr-tool")
+    }
+}
+
+test "discover_documents matches Python glob, heic, single file, and recursive parity" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-disc")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let p10 = std.path.join(tmp.path(), "IMG_10.HEIC")
+        let p2 = std.path.join(tmp.path(), "IMG_2.HEIC")
+        let txt = std.path.join(tmp.path(), "ignore.txt")
+        std.sys.Fs.write(p10, [1u8])?
+        std.sys.Fs.write(p2, [2u8])?
+        std.sys.Fs.write(txt, [3u8])?
+
+        let found = discover_documents(std.path.join(tmp.path(), "*.HEIC"))?
+        assert found.len() == 2u64
+        assert gemini_core.file_basename(found[0u64]) == "IMG_2.HEIC"
+        assert gemini_core.file_basename(found[1u64]) == "IMG_10.HEIC"
+
+        let single = discover_documents(p2)?
+        assert single.len() == 1u64
+        assert gemini_core.file_basename(single[0u64]) == "IMG_2.HEIC"
+
+        let nested = std.path.join(tmp.path(), "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        let webp = std.path.join(nested, "scan.webp")
+        std.sys.Fs.write(webp, [4u8])?
+
+        let rec = discover_documents(std.path.join(tmp.path(), "**/*.webp"))?
+        assert rec.len() == 1u64
+        assert gemini_core.file_basename(rec[0u64]) == "scan.webp"
+    }
+}
+
+test "cli dry-run emits v1alpha endpoint and mediaResolution" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-dry")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let png = std.path.join(tmp.path(), "page1.png")
+        std.sys.Fs.write(png, [137u8, 80u8, 78u8, 71u8])?
+        let out_md = std.path.join(tmp.path(), "out.md")
+
+        let dry = dispatch_cli([
+            std.path.join(tmp.path(), "*.png"),
+            out_md,
+            "--media-resolution", "high",
+            "--model", "flash",
+            "--dry-run",
+        ])?
+        assert dry.stdout.contains("v1alpha/models/gemini-3.8-flash:generateContent")
+        assert dry.stdout.contains("media_resolution_high")
+        assert dry.stdout.contains("\"thinkingLevel\": \"LOW\"")
+    }
+}
+
+test "cli stubbed batch OCR writes naturally ordered Markdown and cost report" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-batch")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        std.sys.Fs.write(std.path.join(tmp.path(), "page_2.png"), [1u8, 2u8])?
+        std.sys.Fs.write(std.path.join(tmp.path(), "page_10.png"), [3u8, 4u8])?
+
+        let reply = r#"{"candidates":[{"content":{"parts":[{"text":"Extracted page content"}]}}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":100,"totalTokenCount":600}}"#
+        http.ClientStubCtrl.on_post("/v1alpha/models/gemini-3.8-flash:generateContent", 200u16, reply)
+
+        let out_md = std.path.join(tmp.path(), "combined.md")
+        let res = dispatch_cli([
+            std.path.join(tmp.path(), "*.png"),
+            out_md.clone(),
+            "--api-key", "test-key",
+            "--max-workers", "4",
+        ])?
+        assert res.stdout.contains("Successfully processed 2/2 documents")
+        assert res.stdout.contains("Input tokens:  1,000")
+        assert res.stdout.contains("Output tokens: 200")
+        assert res.stdout.contains("Total tokens:  1,200")
+
+        let md = std.sys.Fs.read_text(out_md)?
+        assert md.contains("<!-- Source: page_2.png -->\n\nExtracted page content\n\n---\n\n<!-- Source: page_10.png -->\n\nExtracted page content")
+    }
+}
+
+test "cli stubbed single extract supports json output and skips thought parts" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-single")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let pdf = std.path.join(tmp.path(), "invoice.pdf")
+        std.sys.Fs.write(pdf, [37u8, 80u8, 68u8, 70u8])?
+
+        let reply = r#"{"candidates":[{"content":{"parts":[{"text":"thinking...","thought":true},{"text":"Invoice #42"}]}}],"usageMetadata":{"promptTokenCount":200,"candidatesTokenCount":25,"totalTokenCount":225}}"#
+        http.ClientStubCtrl.on_post("/v1alpha/models/gemini-3.5-flash-lite:generateContent", 200u16, reply)
+
+        let res = dispatch_cli([
+            "extract",
+            pdf,
+            "--model", "lite",
+            "--media-resolution", "medium",
+            "--api-key", "test-key",
+            "--json",
+        ])?
+        assert res.stdout.contains("\"ok\":true")
+        assert res.stdout.contains("\"text\":\"Invoice #42\"")
+        assert !res.stdout.contains("thinking...")
+        assert res.stdout.contains("\"total_tokens\":225")
+    }
+}
+
+test "cli batch records HTTP failures in Failed Documents section and reports JSON" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-fail")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        std.sys.Fs.write(std.path.join(tmp.path(), "doc1.png"), [1u8, 2u8])?
+        http.ClientStubCtrl.on_post("/v1alpha/models/gemini-3.8-flash:generateContent", 400u16, "{\"error\":\"bad request\"}")
+
+        let out_md = std.path.join(tmp.path(), "failed.md")
+        let res = dispatch_cli([
+            std.path.join(tmp.path(), "*.png"),
+            out_md.clone(),
+            "--api-key", "test-key",
+            "--json",
+        ])?
+        assert res.stdout.contains("\"failed\":1")
+        let md = std.sys.Fs.read_text(out_md)?
+        assert md.contains("## Failed Documents")
+        assert md.contains("HTTP 400")
+    }
+}
+
+test "cli max-dim re-encodes raster PNG via native prepare_image_jpeg" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-ocr-img")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        // Valid 1x1 white PNG (base64)
+        let png_bytes = gemini_core.decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC")?
+        let png_path = std.path.join(tmp.path(), "dot.png")
+        std.sys.Fs.write(png_path, png_bytes)?
+
+        let (mime, b64, nbytes) = load_document_encoded(png_path, 64u32, 85u32)?
+        assert mime == "image/jpeg"
+        assert nbytes > 0u64
+        assert !b64.is_empty()
+    }
+}
+

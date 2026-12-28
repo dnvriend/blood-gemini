@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-file-search-tool": {
+      "command": "gemini-file-search-tool",
+      "args": ["mcp"]
+    }
+  }
+}

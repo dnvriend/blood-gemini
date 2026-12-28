@@ -1,0 +1,120 @@
+namespace gemini_decision_tool_core
+
+test "model and resolution parsing" {
+    assert Model.parse("gemini-decision-2")? == .Decision2
+    assert Model.parse("gemini-decision-1")? == .Decision1
+    assert MediaResolution.parse("ultra_high")? == .UltraHigh
+    assert MediaResolution.parse("low")? == .Low
+    assert format_commas_u64(262_144u64) == "262,144"
+    assert format_fixed(0.123456, 4u64) == "0.1235"
+    assert format_fixed(estimate_cost(2500u64, 100u64), 6u64) == "0.025000"
+}
+
+test "labeled source and mime detection" {
+    let (lbl, tgt) = parse_labeled_source("Reference=ref.png")
+    assert lbl == .Some("Reference")
+    assert tgt == "ref.png"
+
+    let (lbl2, tgt2) = parse_labeled_source("https://example.com/a.png?token=123")
+    assert lbl2.is_none()
+    assert tgt2 == "https://example.com/a.png?token=123"
+
+    let (lbl3, tgt3) = parse_labeled_source("dir/sub=file.png")
+    assert lbl3.is_none()
+    assert tgt3 == "dir/sub=file.png"
+
+    assert mime_type_for("render.PNG", "image")? == "image/png"
+    assert mime_type_for("clip.mp4", "video")? == "video/mp4"
+    assert mime_type_for("doc.pdf", "document")? == "application/pdf"
+    assert detect_file_kind("notes.md") == "text"
+    assert detect_file_kind("shot.webp") == "image"
+    assert infer_uri_mime("https://example.com/img?x=1", "image") == "image/jpeg"
+}
+
+test "base64 and hex rgb" {
+    assert encode_base64(std.bytes.of_str("hello")) == "aGVsbG8="
+    assert parse_hex_rgb("#554b42")? == 0x0055_4b42u32
+    assert parse_hex_rgb("ffffff")? == 0x00ff_ffffu32
+}
+
+test "native image resize and rgba flatten to jpeg" {
+    // Construct a tiny 4x2 RGBA PNG via Blood's image encoder, then downscale to max_dim=2 JPEG.
+    let raw_ppm = std.bytes.of_str("P6\n4 2\n255\n")
+    let i: u64 = 0u64
+    while i < 24u64 {
+        raw_ppm.push(120u8)
+        i = i + 1u64
+    }
+    let jpg = prepare_image_jpeg(raw_ppm, 2u32, 84u32, 0x0055_4b42u32)?
+    assert jpg.len() > 20u64
+    assert jpg[0u64] == 0xffu8
+    assert jpg[1u64] == 0xd8u8
+    let dec = image.decode(jpg, image.Caps.default())?
+    assert dec.w == 2u32
+    assert dec.h == 1u32
+}
+
+test "decision validation rules" {
+    let q = single_question_map_json("ok_key", noul_question_json("Is this safe?", .None, .None))
+    let good = build_decision_payload_json(.Decision2, json_quote("ls -la"), q)
+    assert validate_decision_payload_json(good).is_none()
+
+    let empty_in = build_decision_payload_json(.Decision2, json_quote("   "), q)
+    assert validate_decision_payload_json(empty_in).is_some()
+
+    let bad_key = single_question_map_json("bad key!", noul_question_json("Safe?", .None, .None))
+    let bad_key_p = build_decision_payload_json(.Decision2, json_quote("hi"), bad_key)
+    assert validate_decision_payload_json(bad_key_p).is_some()
+
+    let gs_blk = media_part_json("image", .None, .Some("gs://bucket/a.png"), "image/png", .Some(.High))?
+    let gs_p = build_decision_payload_json(.Decision2, blocks_array_json([gs_blk]), q)
+    assert validate_decision_payload_json(gs_p).is_some()
+
+    let ultra_pdf = media_part_json("document", .Some("AAAA"), .None, "application/pdf", .Some(.UltraHigh))?
+    let ultra_p = build_decision_payload_json(.Decision2, blocks_array_json([ultra_pdf]), q)
+    assert validate_decision_payload_json(ultra_p).is_some()
+
+    let one_opt = single_question_map_json("route", choice_question_json("Pick", [("only", "One")]))
+    let one_opt_p = build_decision_payload_json(.Decision2, json_quote("hi"), one_opt)
+    assert validate_decision_payload_json(one_opt_p).is_some()
+}
+
+test "gating precedence and claude hook formatting" {
+    let resp_json = r#"{"answers":{"is_readonly":{"type":"noul","noul":0.95,"confidence":0.90},"risk_level":{"type":"score","score":1.5,"confidence":0.85}},"usage":{"total_input_tokens":50,"total_output_tokens":0,"total_tokens":50}}"#
+    let rules_json = r#"{"is_readonly":{"min_noul":0.85,"min_confidence":0.75,"on_fail":"block"},"risk_level":{"max_score":0.75,"min_confidence":0.65,"on_fail":"escalate"}}"#
+    let resp = std.json.Value.parse(resp_json)?
+    let rules = std.json.Value.parse(rules_json)?
+    let (verdict, checks) = evaluate_policy_gates(resp, rules)
+    assert verdict == .Escalate
+    assert verdict_to_exit_code(verdict) == EXIT_ESCALATE
+    assert checks.len() == 2u64
+    let hook = format_claude_hook_output(verdict, checks)
+    assert hook.hookSpecificOutput.permissionDecision == "ask"
+    assert format_usage(resp) == .Some("usage: input_tokens=50 output_tokens=0 total_tokens=50")
+}
+
+test "builtin policies csv jsonl and glob" {
+    let names = builtin_policy_names()
+    assert names.len() == 6u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        let raw = builtin_policy_json(names[i]) ?? ""
+        let doc = parse_policy_json(raw, names[i])?
+        assert doc.is_object()
+        i = i + 1u64
+    }
+
+    let csv_data = std.bytes.of_str("QID,Title\n38173,TLS 1.0\n42001,Open Port\n")
+    let csv_items = parse_csv_items(csv_data, "findings.csv", .Some("QID"))?
+    assert csv_items.len() == 2u64
+    assert csv_items[0u64].item_id == "38173"
+
+    let jsonl = "{\"id\":\"a1\",\"msg\":\"hi\"}\n\n{\"msg\":\"second\"}\n"
+    let j_items = parse_jsonl_items(jsonl, "in.jsonl")?
+    assert j_items.len() == 2u64
+    assert j_items[0u64].item_id == "a1"
+    assert j_items[1u64].item_id == "in.jsonl:line-3"
+
+    assert glob_match("*.pdf", "contract.pdf")
+    assert !glob_match("*.pdf", "contract.txt")
+}

@@ -1,0 +1,231 @@
+/// Offline CLI tests using `http.Client.Stub` for gemini-omni-tool.
+namespace gemini_omni_tool_cli
+
+priv fn stub_inline_interaction_json(video_b64: str) -> str {
+    "{\"id\":\"v1_1\",\"status\":\"completed\",\"model\":\"gemini-omni-1.2-flash\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"video\",\"mime_type\":\"video/mp4\",\"data\":\"${video_b64}\"}]}]}"
+}
+
+test "cli version, help, guide, pricing, and completion" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-omni-tool version 0.1.0"
+
+        let vv = dispatch_cli(["-vv", "--version"])?
+        assert vv.stdout == "gemini-omni-tool version 0.1.0"
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("gemini-omni-tool")
+        assert g.stdout.contains("omni_video_generate")
+
+        let vh = dispatch_cli(["video"])?
+        assert vh.stdout.contains("Generate")
+
+        let ih = dispatch_cli(["interactions"])?
+        assert ih.stdout.contains("get")
+
+        let fh = dispatch_cli(["files"])?
+        assert fh.stdout.contains("upload")
+
+        let pc = dispatch_cli(["pricing", "cost", "--seconds", "8"])?
+        assert pc.stdout.contains("$0.8109")
+        assert pc.stdout.contains("total: $0.8109")
+
+        let pr = dispatch_cli(["pricing", "rates"])?
+        assert pr.stdout.contains("360p")
+        assert pr.stdout.contains("4k")
+
+        let comp = dispatch_cli(["completion", "generate", "zsh"])?
+        assert comp.stdout.contains("#compdef gemini-omni-tool")
+    }
+}
+
+test "cli dry-run payload parity for generate, edit, and extend" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let gen = dispatch_cli([
+            "video", "generate", "A marble rolls",
+            "--aspect", "9:16",
+            "--resolution", "4k",
+            "--task", "text_to_video",
+            "--dry-run",
+        ])?
+        let parsed = std.json.Value.parse(gen.stdout)?
+        assert parsed.get("model")? == std.json.Value.Str { value: "gemini-omni-1.2-flash" }
+        let rf = parsed.get("response_format")?
+        assert rf.get("aspect_ratio")? == std.json.Value.Str { value: "9:16" }
+        assert rf.get("resolution")? == std.json.Value.Str { value: "4k" }
+        assert rf.get("delivery")? == std.json.Value.Str { value: "uri" }
+        assert rf.get("type")? == std.json.Value.Str { value: "video" }
+
+        let edit_prev = dispatch_cli([
+            "video", "edit", "Make violin invisible",
+            "--previous", "v1_0",
+            "--dry-run",
+        ])?
+        assert edit_prev.stdout.contains("\"previous_interaction_id\": \"v1_0\"")
+        assert !edit_prev.stdout.contains("generation_config")
+
+        let ext_vid = dispatch_cli([
+            "video", "extend", "Continue scene",
+            "--video", "clip.mp4",
+            "--dry-run",
+        ])?
+        assert ext_vid.stdout.contains("\"task\": \"extend\"")
+        assert ext_vid.stdout.contains("dry-run-clip.mp4")
+
+        let bad_edit = try {
+            let _ = dispatch_cli(["video", "edit", "no source"])?
+            false
+        } catch {
+            CliError { message, code } => code == 1u8 && message.contains("--previous")
+        }
+        assert bad_edit
+    }
+}
+
+test "cli stubbed video generate writes inline mp4 and uri-delivery mp4" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-omni-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let b64 = gemini_core.encode_base64(std.bytes.of_str("fake-mp4-bytes"))
+        http.ClientStubCtrl.on_post("/v1beta/interactions", 200u16, stub_inline_interaction_json(b64))
+
+        let out_mp4 = std.path.join(tmp.path(), "out.mp4")
+        let res = dispatch_cli_with_poll([
+            "video", "generate", "a marble rolls",
+            "--aspect", "9:16",
+            "--resolution", "360p",
+            "--out", out_mp4.clone(),
+            "--api-key", "test-key",
+        ], 0i64)?
+        assert res.stdout.contains("id=v1_1 status=completed model=gemini-omni-1.2-flash")
+        assert res.stdout.contains("video saved to")
+        let saved = std.sys.Fs.read(out_mp4)?
+        assert (std.text.from_utf8_slice(saved) ?? "") == "fake-mp4-bytes"
+
+        // URI delivery flow: POST returns uri -> GET /files/abc -> GET download uri
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/v1beta/interactions",
+            200u16,
+            r#"{"id":"v1_uri","status":"completed","model":"gemini-omni-1.2-flash","steps":[{"type":"model_output","content":[{"type":"video","uri":"https://generativelanguage.googleapis.com/v1beta/files/vid123:download?alt=media"}]}]}"#,
+        )
+        http.ClientStubCtrl.on_get("/v1beta/files/vid123", 200u16, r#"{"name":"files/vid123","state":"ACTIVE"}"#)
+        http.ClientStubCtrl.on_get("/v1beta/files/vid123:download", 200u16, "uri-mp4-payload")
+
+        let out_uri = std.path.join(tmp.path(), "hires.mp4")
+        let res2 = dispatch_cli_with_poll([
+            "video", "generate", "mountain sunrise",
+            "--resolution", "4k",
+            "--out", out_uri.clone(),
+            "--api-key", "test-key",
+        ], 0i64)?
+        assert res2.stdout.contains("id=v1_uri")
+        let saved2 = std.sys.Fs.read(out_uri)?
+        assert (std.text.from_utf8_slice(saved2) ?? "") == "uri-mp4-payload"
+    }
+}
+
+test "cli stubbed interactions get and files upload/get" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-omni-files")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let b64 = gemini_core.encode_base64(std.bytes.of_str("recovered-mp4"))
+        http.ClientStubCtrl.on_get("/v1beta/interactions/v1_1", 200u16, stub_inline_interaction_json(b64))
+
+        let ig = dispatch_cli_with_poll(["interactions", "get", "v1_1", "--json", "--api-key", "test-key"], 0i64)?
+        let parsed = std.json.Value.parse(ig.stdout)?
+        assert parsed.get("id")? == std.json.Value.Str { value: "v1_1" }
+
+        let out_rec = std.path.join(tmp.path(), "recovered.mp4")
+        let ig2 = dispatch_cli_with_poll(["interactions", "get", "v1_1", "--out", out_rec.clone(), "--api-key", "test-key"], 0i64)?
+        assert ig2.stdout.contains("video saved to")
+        assert (std.text.from_utf8_slice(std.sys.Fs.read(out_rec)?) ?? "") == "recovered-mp4"
+
+        // Files get
+        http.ClientStubCtrl.on_get("/v1beta/files/abc", 200u16, r#"{"state":"ACTIVE","name":"files/abc"}"#)
+        let fg = dispatch_cli_with_poll(["files", "get", "files/abc", "--api-key", "test-key"], 0i64)?
+        assert fg.stdout == "state=ACTIVE"
+
+        // Files upload (2-step resumable + poll)
+        let sample_png = std.path.join(tmp.path(), "frame.png")
+        std.sys.Fs.write(sample_png, std.bytes.of_str("PNGDATA"))?
+        let start_hdrs = http.ClientHeaders.new()
+        start_hdrs.append("x-goog-upload-url", "https://generativelanguage.googleapis.com/upload/v1beta/files/sess1")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/upload/v1beta/files" },
+            reply: .Ok { status: 200u16, headers: start_hdrs, body: [] },
+        })
+        http.ClientStubCtrl.on_post(
+            "/upload/v1beta/files/sess1",
+            200u16,
+            r#"{"file":{"name":"files/up1","uri":"https://generativelanguage.googleapis.com/v1beta/files/up1","state":"ACTIVE"}}"#,
+        )
+        http.ClientStubCtrl.on_get("/v1beta/files/up1", 200u16, r#"{"name":"files/up1","state":"ACTIVE"}"#)
+
+        let fu = dispatch_cli_with_poll(["files", "upload", sample_png, "--api-key", "test-key"], 0i64)?
+        assert fu.stdout == "state=ACTIVE\nhttps://generativelanguage.googleapis.com/v1beta/files/up1"
+    }
+}
+
+test "cli stubbed edit, extend, failed file poll, and validation errors" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-omni-edit")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let b64 = gemini_core.encode_base64(std.bytes.of_str("edited-mp4"))
+        http.ClientStubCtrl.on_post("/v1beta/interactions", 200u16, stub_inline_interaction_json(b64))
+
+        let out_e = std.path.join(tmp.path(), "e.mp4")
+        let res_e = dispatch_cli_with_poll([
+            "video", "edit", "make violin invisible",
+            "--previous", "v1_0",
+            "--out", out_e.clone(),
+            "--api-key", "test-key",
+        ], 0i64)?
+        assert res_e.stdout.contains("id=v1_1")
+        assert (std.text.from_utf8_slice(std.sys.Fs.read(out_e)?) ?? "") == "edited-mp4"
+
+        let out_x = std.path.join(tmp.path(), "x.mp4")
+        let res_x = dispatch_cli_with_poll([
+            "video", "extend", "continue scene",
+            "--previous", "v1_0",
+            "--out", out_x.clone(),
+            "--api-key", "test-key",
+        ], 0i64)?
+        assert res_x.stdout.contains("id=v1_1")
+        assert (std.text.from_utf8_slice(std.sys.Fs.read(out_x)?) ?? "") == "edited-mp4"
+
+        // Local PNG image in dry-run gets base64 encoded
+        let img = std.path.join(tmp.path(), "ref.png")
+        std.sys.Fs.write(img, std.bytes.of_str("IMG123"))?
+        let dry_img = dispatch_cli([
+            "video", "generate", "animate this",
+            "--image", img.clone(),
+            "--dry-run",
+        ])?
+        assert dry_img.stdout.contains("\"mime_type\": \"image/png\"")
+        assert dry_img.stdout.contains(gemini_core.encode_base64(std.bytes.of_str("IMG123")))
+
+        // FAILED file state surfaces an error
+        http.ClientStubCtrl.on_get("/v1beta/files/bad1", 200u16, r#"{"name":"files/bad1","state":"FAILED"}"#)
+        let failed_ok = try {
+            let _ = wait_for_file_active(omni_config(), "test-key", "bad1", 0i64, 3u64)?
+            false
+        } catch {
+            e => e.message.contains("processing failed")
+        }
+        assert failed_ok
+
+        // Negative seconds rejected with usage code 2
+        let neg_ok = try {
+            let _ = dispatch_cli(["pricing", "cost", "--seconds", "-1"])?
+            false
+        } catch {
+            CliError { code, .. } => code == 2u8
+        }
+        assert neg_ok
+    }
+}

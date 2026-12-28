@@ -1,0 +1,140 @@
+/// Voice catalog, model aliases, pricing, and validation for Gemini TTS.
+namespace gemini_tts_tool_core
+
+pub const APP_NAME: str = "gemini-tts-tool"
+pub const APP_VERSION: str = "1.0.0"
+pub const DEFAULT_MODEL: str = "gemini-3.8-flash-tts"
+pub const DEFAULT_VOICE: str = "Puck"
+
+pub struct TtsError {
+    pub message: str
+}
+
+impl std.Show for TtsError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct SynthesisUsage {
+    pub model: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub estimated_cost_usd: f64
+}
+
+pub fn SynthesisUsage.format_summary(u: SynthesisUsage) -> str {
+    let usd = "$"
+    let cost_s = gemini_core.format_fixed(u.estimated_cost_usd, 5u64)
+    "Usage (${u.model}): ${u.input_tokens} in / ${u.output_tokens} audio out tokens · est. ${usd}${cost_s}"
+}
+
+pub fn all_voices() -> Vec<str> {
+    [
+        "Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda",
+        "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus",
+        "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi",
+        "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima",
+        "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
+    ]
+}
+
+pub fn all_model_pairs() -> Vec<(str, str)> {
+    [
+        ("flash", "gemini-3.8-flash-tts"),
+        ("lite", "gemini-3.8-flash-lite-tts"),
+        ("flash-3.1", "gemini-3.1-flash-tts-preview"),
+        ("flash-2.5", "gemini-2.5-flash-preview-tts"),
+        ("pro", "gemini-2.5-pro-preview-tts"),
+    ]
+}
+
+pub fn validate_voice(voice: str) -> str fails { TtsError } {
+    let voices = all_voices()
+    let i: u64 = 0u64
+    while i < voices.len() {
+        if voices[i] == voice { return voice.clone() }
+        i = i + 1u64
+    }
+    fail TtsError {
+        message: "Invalid voice '${voice}'.\n\nAvailable voices: Zephyr, Puck, Charon, Kore, Fenrir... (30 total)\n\nWhat to do:\n  1. View all voices: gemini-tts-tool list-voices\n  2. Try a popular voice: --voice Puck (default), --voice Kore, or --voice Zephyr\n  3. Use any voice from the list with: --voice <VoiceName>",
+    }
+}
+
+pub fn validate_model(model: str) -> str fails { TtsError } {
+    let pairs = all_model_pairs()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full) = pairs[i]
+        if model == alias || model == full {
+            return full.clone()
+        }
+        i = i + 1u64
+    }
+    fail TtsError {
+        message: "Invalid model '${model}'.\n\nAvailable models:\n  • flash (default) - gemini-3.8-flash-tts (GA workhorse)\n  • lite - gemini-3.8-flash-lite-tts (fast/cheap)\n  • flash-3.1 - gemini-3.1-flash-tts-preview\n  • flash-2.5 - gemini-2.5-flash-preview-tts (legacy)\n  • pro - gemini-2.5-pro-preview-tts (legacy)\n\nWhat to do:\n  1. View all models: gemini-tts-tool list-models\n  2. Use model alias: --model flash, --model lite, or --model pro\n  3. Use full name: --model gemini-3.8-flash-tts",
+    }
+}
+
+pub fn validate_sample_rate(rate: u32) -> u32 fails { TtsError } {
+    if rate == 24_000u32 || rate == 48_000u32 { return rate }
+    fail TtsError { message: "Unsupported sample rate ${rate} (use 24000 or 48000)" }
+}
+
+pub fn estimate_cost_usd(model: str, input_tokens: u64, output_tokens: u64) -> f64 {
+    let (in_rate, out_rate): (f64, f64) = if model == "gemini-3.8-flash-tts" {
+        (0.50, 9.00)
+    } else if model == "gemini-3.8-flash-lite-tts" {
+        (0.50, 6.00)
+    } else if model == "gemini-2.5-pro-preview-tts" {
+        (1.00, 20.00)
+    } else {
+        (0.50, 10.00)
+    }
+    (input_tokens.to_f64() * in_rate + output_tokens.to_f64() * out_rate) / 1_000_000.0
+}
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub fn format_voices_list() -> str {
+    let voices = all_voices()
+    let lines: Vec<str> = ["Available Gemini TTS Voices (30 total):", ""]
+    let i: u64 = 0u64
+    while i < voices.len() {
+        let num = i + 1u64
+        let pad = if num < 10u64 { " " } else { "" }
+        lines.push("  ${pad}${num}. ${voices[i]}")
+        i = i + 1u64
+    }
+    lines.push("")
+    lines.push("Default voice: Puck")
+    lines.push("")
+    lines.push("Use with: --voice <name>")
+    std.text.join(lines, "\n")
+}
+
+pub fn format_models_list() -> str {
+    let pairs = all_model_pairs()
+    let lines: Vec<str> = ["Available Gemini TTS Models:", ""]
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full) = pairs[i]
+        let padded = alias.clone()
+        while padded.len() < 9u64 { padded.push(" ") }
+        lines.push("  • ${padded} → ${full}")
+        i = i + 1u64
+    }
+    lines.push("")
+    lines.push("Default model: flash (gemini-3.8-flash-tts)")
+    lines.push("")
+    lines.push("Model characteristics:")
+    lines.push("  • flash: Fast GA workhorse (gemini-3.8-flash-tts)")
+    lines.push("  • lite:  Fastest / lowest cost (gemini-3.8-flash-lite-tts)")
+    lines.push("  • pro:   Legacy high-quality preview (gemini-2.5-pro-preview-tts)")
+    lines.push("")
+    lines.push("Use with: --model <alias> or --model <full-name>")
+    std.text.join(lines, "\n")
+}

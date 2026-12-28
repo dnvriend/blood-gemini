@@ -1,0 +1,4 @@
+title = "GeminiDecisionTool gitleaks config"
+
+[extend]
+useDefault = true

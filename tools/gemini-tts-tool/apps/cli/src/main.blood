@@ -1,0 +1,57 @@
+/// CLI entrypoint for gemini-tts-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_tts_tool_cli
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.is_empty() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    let cmd = args[0u64]
+    let rest = args[1u64..args.len()]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return CmdOutcome { stdout: gemini_tts_tool_core.version_line() }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { stdout: guide_text() }
+    }
+    if cmd == "synthesize" { return cmd_synthesize(rest)? }
+    if cmd == "render" { return cmd_render(rest)? }
+    if cmd == "multi-voice" { return cmd_multi_voice(rest)? }
+    if cmd == "list-voices" { return cmd_list_voices(rest) }
+    if cmd == "list-models" { return cmd_list_models(rest) }
+    if cmd == "list-profiles" { return cmd_list_profiles(rest)? }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError { message: "Unknown command '${cmd}' (run 'gemini-tts-tool --help' or 'gemini-tts-tool guide')" }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            0u8
+        } catch {
+            CliError { message } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("Error: ${message}")
+                }
+                1u8
+            }
+        }
+    }
+}

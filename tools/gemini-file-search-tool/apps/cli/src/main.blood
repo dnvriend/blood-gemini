@@ -1,0 +1,99 @@
+/// CLI entrypoint for gemini-file-search-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_file_search_tool_cli
+
+priv fn dispatch_store_group(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || has_help_flag(args) && args.len() == 1u64 {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool store <create|list|get|update|delete> [ARGS...]" }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "create" { return cmd_create_store(rest)? }
+    if sub == "list" { return cmd_list_stores(rest)? }
+    if sub == "get" { return cmd_get_store(rest)? }
+    if sub == "update" { return cmd_update_store(rest)? }
+    if sub == "delete" { return cmd_delete_store(rest)? }
+    fail CliError { message: "Unknown store subcommand '${sub}' (expected create|list|get|update|delete)", exit_code: 2u8 }
+}
+
+priv fn dispatch_docs_group(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if args.is_empty() || has_help_flag(args) && args.len() == 1u64 {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool docs <list|delete> [ARGS...]" }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "list" { return cmd_list_documents(rest)? }
+    if sub == "delete" { return cmd_delete_document(rest)? }
+    fail CliError { message: "Unknown docs subcommand '${sub}' (expected list|delete)", exit_code: 2u8 }
+}
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let filtered: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] != "--json" { filtered.push(args[i].clone()) }
+        i = i + 1u64
+    }
+    if filtered.is_empty() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    let cmd = filtered[0u64]
+    let rest = filtered[1u64..filtered.len()]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return CmdOutcome { stdout: gemini_file_search_tool_core.version_line() }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { stdout: guide_text() }
+    }
+    if cmd == "create-store" { return cmd_create_store(rest)? }
+    if cmd == "list-stores" { return cmd_list_stores(rest)? }
+    if cmd == "get-store" { return cmd_get_store(rest)? }
+    if cmd == "update-store" { return cmd_update_store(rest)? }
+    if cmd == "delete-store" { return cmd_delete_store(rest)? }
+    if cmd == "store" { return dispatch_store_group(rest)? }
+    if cmd == "list-documents" { return cmd_list_documents(rest)? }
+    if cmd == "delete-document" { return cmd_delete_document(rest)? }
+    if cmd == "docs" || cmd == "documents" { return dispatch_docs_group(rest)? }
+    if cmd == "upload" { return cmd_upload(rest)? }
+    if cmd == "query" { return cmd_query(rest)? }
+    if cmd == "sync-cache" { return cmd_sync_cache(rest)? }
+    if cmd == "flush-cache" { return cmd_flush_cache(rest)? }
+    if cmd == "cache-report" { return cmd_cache_report(rest)? }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError {
+        message: "Unknown command '${cmd}' (run 'gemini-file-search-tool --help' or 'gemini-file-search-tool guide')",
+        exit_code: 2u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            0u8
+        } catch {
+            CliError { message, exit_code } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("Error: ${message}")
+                }
+                exit_code
+            }
+        }
+    }
+}

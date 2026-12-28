@@ -1,0 +1,337 @@
+/// Native stdio MCP server for gemini-music-tool with warm HTTP/TLS pooling and strict schemas.
+namespace gemini_music_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpGenerateArgs {
+    prompt: str
+    out: str = ""
+    format: str = "wav"
+    model: str = "lyria-4"
+    lyrics_text: str = ""
+    lyrics_file: str = ""
+    audio_files: Vec<str> = []
+    image_files: Vec<str> = []
+    previous_interaction_id: str = ""
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpEditArgs {
+    interaction_id: str
+    prompt: str
+    out: str = ""
+    format: str = "wav"
+    lyrics_text: str = ""
+    lyrics_file: str = ""
+    audio_files: Vec<str> = []
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClipArgs {
+    prompt: str
+    out: str = "clip.mp3"
+    image_files: Vec<str> = []
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInteractionsGetArgs {
+    interaction_id: str
+    out: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpFilePathArgs {
+    path: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpFileNameArgs {
+    file_name: str
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpFilesListArgs {
+    page_size: u64 = 20u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPricingCostArgs {
+    model: str = "lyria-4"
+    count: u64 = 1u64
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_GENERATE_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Music prompt (genre, instruments, BPM, key, duration 45s-5m, outro)."},"out":{"type":"string","description":"Output audio path (defaults to output.wav or output.mp3)."},"format":{"type":"string","description":"wav (default, 48 kHz lossless PCM) or mp3."},"model":{"type":"string","description":"lyria-4 (default), lyria-3.5, or lyria-3-clip-preview."},"lyrics_text":{"type":"string","description":"Optional inline custom lyrics."},"lyrics_file":{"type":"string","description":"Optional path to custom lyrics file."},"audio_files":{"type":"array","items":{"type":"string"},"description":"Purely instrumental audio reference paths (lyria-4 only)."},"image_files":{"type":"array","items":{"type":"string"},"description":"Image paths (legacy lyria-3.5 / clip only, max 10)."},"previous_interaction_id":{"type":"string","description":"Prior lyria-4 interaction ID for multi-turn editing/branching."},"dry_run":{"type":"boolean","description":"If true, return exact API JSON payload without calling the API."}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_EDIT_SCHEMA: str = r#"{"type":"object","properties":{"interaction_id":{"type":"string","description":"Prior lyria-4 interaction ID to edit or branch from."},"prompt":{"type":"string","description":"Edit instruction (inpaint, stem swap, extend, translate)."},"out":{"type":"string","description":"Output audio path (defaults to edited.wav or edited.mp3)."},"format":{"type":"string","description":"wav (default) or mp3."},"lyrics_text":{"type":"string"},"lyrics_file":{"type":"string"},"audio_files":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["interaction_id","prompt"],"additionalProperties":false}"#
+
+const MCP_CLIP_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt for 30s MP3 clip (lyria-3-clip-preview, $0.04)."},"out":{"type":"string","description":"Output MP3 path (default clip.mp3)."},"image_files":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_INTERACTIONS_GET_SCHEMA: str = r#"{"type":"object","properties":{"interaction_id":{"type":"string","description":"Interaction ID to inspect."},"out":{"type":"string","description":"Optional output path to save extracted audio."}},"required":["interaction_id"],"additionalProperties":false}"#
+
+const MCP_FILE_PATH_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Local audio file path to upload via Gemini Files API."}},"required":["path"],"additionalProperties":false}"#
+
+const MCP_FILE_NAME_SCHEMA: str = r#"{"type":"object","properties":{"file_name":{"type":"string","description":"Gemini Files API file name (e.g. files/abc123)."}},"required":["file_name"],"additionalProperties":false}"#
+
+const MCP_FILES_LIST_SCHEMA: str = r#"{"type":"object","properties":{"page_size":{"type":"integer","description":"Maximum files to return (default 20)."}},"additionalProperties":false}"#
+
+const MCP_PRICING_COST_SCHEMA: str = r#"{"type":"object","properties":{"model":{"type":"string","description":"lyria-4 (default), lyria-3.5, or lyria-3-clip-preview."},"count":{"type":"integer","description":"Number of requests (default 1)."}},"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "music_generate",
+                    "Generate a full song via Lyria 4 (default, 48 kHz WAV) or legacy Lyria 3.5 / clip over a warm TLS pool. Supports dry_run.",
+                    mcp.Schema.parse(MCP_GENERATE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "music_edit",
+                    "Multi-turn edit or branch on an existing Lyria 4 interaction ID (previous_interaction_id).",
+                    mcp.Schema.parse(MCP_EDIT_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "music_clip",
+                    "Generate a legacy 30-second MP3 clip via lyria-3-clip-preview ($0.04).",
+                    mcp.Schema.parse(MCP_CLIP_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "interactions_get",
+                    "Inspect an interaction status and lyrics (without dumping raw base64 audio); optionally save audio to out.",
+                    mcp.Schema.parse(MCP_INTERACTIONS_GET_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "files_upload",
+                    "Upload a local instrumental audio file via Gemini Files API for Lyria 4 conditioning.",
+                    mcp.Schema.parse(MCP_FILE_PATH_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "files_list",
+                    "List uploaded Gemini Files API entries.",
+                    mcp.Schema.parse(MCP_FILES_LIST_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "files_get",
+                    "Get metadata for a Gemini Files API entry.",
+                    mcp.Schema.parse(MCP_FILE_NAME_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "files_delete",
+                    "Delete a Gemini Files API entry.",
+                    mcp.Schema.parse(MCP_FILE_NAME_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "pricing_cost",
+                    "Estimate offline USD cost for Lyria generation requests.",
+                    mcp.Schema.parse(MCP_PRICING_COST_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "pricing_rates",
+                    "Return the Lyria per-request rate card.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_music_tool_core.APP_NAME.clone(),
+            gemini_music_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini Lyria music generation server over a warm TLS pool. Call pricing_cost or pass dry_run=true before billed generations. Audio is written directly to disk; responses stay compact without raw base64 blobs.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn format_gen_result_json(res: GenerationResult) -> str {
+    let lp = match res.lyrics_path {
+        .Some(p) => gemini_core.json_quote(p),
+        .None => "null",
+    }
+    let prev = match res.previous_interaction_id {
+        .Some(p) => if p.is_empty() { "null" } else { gemini_core.json_quote(p) },
+        .None => "null",
+    }
+    let compact = "{\"ok\":true,\"id\":${gemini_core.json_quote(res.id)},\"status\":${gemini_core.json_quote(res.status)},\"model\":${gemini_core.json_quote(res.model)},\"output\":${gemini_core.json_quote(res.output_path)},\"bytes\":${res.audio_bytes},\"prompt_path\":${gemini_core.json_quote(res.prompt_path)},\"lyrics_path\":${lp},\"lyrics\":${gemini_core.json_quote(res.lyrics)},\"previous_interaction_id\":${prev}}"
+    gemini_core.dump_json_pretty(compact)
+}
+
+priv fn resolve_mcp_lyrics(lyrics_text: str, lyrics_file: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if !lyrics_text.is_empty() { return .Some(lyrics_text.clone()) }
+    if !lyrics_file.is_empty() {
+        let p = expand_home(lyrics_file)
+        let txt = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError { message: "Lyrics file not found or unreadable: ${p}" }
+            std.Malformed { .. } => fail CliError { message: "Lyrics file is not valid UTF-8: ${p}" }
+        }
+        return .Some(txt)
+    }
+    .None
+}
+
+priv fn run_mcp_generate(a: McpGenerateArgs) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let model = gemini_music_tool_core.Model.parse(a.model) catch { e => fail CliError { message: e.message } }
+    let fmt = gemini_music_tool_core.AudioFormat.parse(a.format) catch { e => fail CliError { message: e.message } }
+    let prev: Option<str> = if a.previous_interaction_id.is_empty() { .None } else { .Some(a.previous_interaction_id.clone()) }
+    if gemini_music_tool_core.validate_generation_options(model, fmt, a.image_files.len(), a.audio_files.len(), prev) is .Some(err) {
+        fail CliError { message: err }
+    }
+    let key = if a.dry_run { "" } else { resolve_key(.None)? }
+    let lyrics = resolve_mcp_lyrics(a.lyrics_text, a.lyrics_file)?
+    let (final_prompt, parts) = assemble_prompt_and_parts(a.prompt, lyrics, a.audio_files, a.image_files, key, a.dry_run)?
+    let payload = gemini_music_tool_core.build_interaction_payload(model, parts, .Some(fmt), prev)
+    if a.dry_run {
+        return gemini_core.dump_json_pretty(payload)
+    }
+    let out_opt: Option<str> = if a.out.is_empty() { .None } else { .Some(a.out.clone()) }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(out_opt, fmt, "output"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: final_prompt,
+        out_path: target,
+        api_key: key,
+        previous_interaction_id: prev,
+    })?
+    format_gen_result_json(res)
+}
+
+priv fn run_mcp_edit(a: McpEditArgs) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let fmt = gemini_music_tool_core.AudioFormat.parse(a.format) catch { e => fail CliError { message: e.message } }
+    let key = if a.dry_run { "" } else { resolve_key(.None)? }
+    let lyrics = resolve_mcp_lyrics(a.lyrics_text, a.lyrics_file)?
+    let empty_imgs: Vec<str> = []
+    let (final_prompt, parts) = assemble_prompt_and_parts(a.prompt, lyrics, a.audio_files, empty_imgs, key, a.dry_run)?
+    let payload = gemini_music_tool_core.build_interaction_payload(.Lyria4, parts, .Some(fmt), .Some(a.interaction_id.clone()))
+    if a.dry_run {
+        return gemini_core.dump_json_pretty(payload)
+    }
+    let out_opt: Option<str> = if a.out.is_empty() { .None } else { .Some(a.out.clone()) }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(out_opt, fmt, "edited"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: final_prompt,
+        out_path: target,
+        api_key: key,
+        previous_interaction_id: .Some(a.interaction_id.clone()),
+    })?
+    format_gen_result_json(res)
+}
+
+priv fn run_mcp_clip(a: McpClipArgs) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if a.image_files.len() > gemini_music_tool_core.MAX_INPUT_IMAGES {
+        fail CliError { message: "at most ${gemini_music_tool_core.MAX_INPUT_IMAGES} images per prompt" }
+    }
+    let key = if a.dry_run { "" } else { resolve_key(.None)? }
+    let parts = build_image_parts(a.image_files)?
+    parts.push(.Text { text: a.prompt.clone() })
+    let payload = gemini_music_tool_core.build_interaction_payload(.Clip, parts, .None, .None)
+    if a.dry_run {
+        return gemini_core.dump_json_pretty(payload)
+    }
+    let out_opt: Option<str> = if a.out.is_empty() { .None } else { .Some(a.out.clone()) }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(out_opt, .Mp3, "clip"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: a.prompt.clone(),
+        out_path: target,
+        api_key: key,
+    })?
+    format_gen_result_json(res)
+}
+
+priv fn run_mcp_interactions_get(a: McpInteractionsGetArgs) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let key = resolve_key(.None)?
+    let resp = gemini_client.get_interaction(read_http_config(), key, a.interaction_id) catch {
+        e => fail CliError { message: e.message }
+    }
+    let id = gemini_music_tool_core.interaction_field_str(resp, "id")
+    let status = gemini_music_tool_core.interaction_field_str(resp, "status")
+    let model = gemini_music_tool_core.interaction_field_str(resp, "model")
+    let lyrics = gemini_music_tool_core.extract_lyrics(resp)
+    let saved_json = "null"
+    let saved_bytes: u64 = 0u64
+    if !a.out.is_empty() {
+        let target = expand_home(a.out)
+        let bytes = gemini_music_tool_core.extract_audio_bytes(resp) catch {
+            e => fail CliError { message: e.message }
+        }
+        std.sys.Fs.write(target, bytes) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Failed to write audio file: ${target}" }
+        }
+        saved_bytes = bytes.len()
+        saved_json = gemini_core.json_quote(target)
+    }
+    let compact = "{\"ok\":true,\"id\":${gemini_core.json_quote(id)},\"status\":${gemini_core.json_quote(status)},\"model\":${gemini_core.json_quote(model)},\"lyrics\":${gemini_core.json_quote(lyrics)},\"saved_output\":${saved_json},\"saved_bytes\":${saved_bytes}}"
+    gemini_core.dump_json_pretty(compact)
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs } {
+    try {
+        match call.name {
+            "music_generate" => mcp.Tool.Result.text(run_mcp_generate(call.decode<McpGenerateArgs>()?)?)
+            "music_edit" => mcp.Tool.Result.text(run_mcp_edit(call.decode<McpEditArgs>()?)?)
+            "music_clip" => mcp.Tool.Result.text(run_mcp_clip(call.decode<McpClipArgs>()?)?)
+            "interactions_get" => mcp.Tool.Result.text(run_mcp_interactions_get(call.decode<McpInteractionsGetArgs>()?)?)
+            "files_upload" => {
+                let a = call.decode<McpFilePathArgs>()?
+                let out = cmd_files(["upload", a.path, "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "files_list" => {
+                let a = call.decode<McpFilesListArgs>()?
+                let out = cmd_files(["list", "--page-size", std.text.show(a.page_size), "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "files_get" => {
+                let a = call.decode<McpFileNameArgs>()?
+                let out = cmd_files(["get", a.file_name, "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "files_delete" => {
+                let a = call.decode<McpFileNameArgs>()?
+                let out = cmd_files(["delete", a.file_name, "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "pricing_cost" => {
+                let a = call.decode<McpPricingCostArgs>()?
+                let model = gemini_music_tool_core.Model.parse(a.model) catch { e => fail CliError { message: e.message } }
+                if a.count < 1u64 { fail CliError { message: "count must be >= 1" } }
+                mcp.Tool.Result.text(gemini_music_tool_core.format_cost_json(model, a.count))
+            }
+            "pricing_rates" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(gemini_music_tool_core.format_rates_json())
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

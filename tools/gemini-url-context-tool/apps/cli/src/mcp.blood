@@ -1,0 +1,93 @@
+/// Native stdio MCP server for gemini-url-context-tool with warm HTTP/TLS pooling.
+namespace gemini_url_context_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpQueryArgs {
+    prompt: str
+    enable_search: bool = true
+    verbose: bool = false
+    text_only: bool = false
+    model: str = gemini_url_context_tool_core.DEFAULT_MODEL
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDryRunArgs {
+    prompt: str
+    enable_search: bool = true
+    model: str = gemini_url_context_tool_core.DEFAULT_MODEL
+}
+
+const MCP_QUERY_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt containing one or more URLs for Gemini to fetch and analyze."},"enable_search":{"type":"boolean","description":"Enable Google Search grounding alongside URL context (default true)."},"verbose":{"type":"boolean","description":"Include grounding_metadata in JSON output (default false)."},"text_only":{"type":"boolean","description":"Return plain text response instead of JSON (default false)."},"model":{"type":"string","description":"Gemini model name (default gemini-2.5-flash)."}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_DRY_RUN_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt containing URLs to validate and preview."},"enable_search":{"type":"boolean","description":"Whether google_search tool is included (default true)."},"model":{"type":"string","description":"Gemini model name (default gemini-2.5-flash)."}},"required":["prompt"],"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "url_context_query",
+                    "Query Gemini with URL Context (and optional Google Search grounding) over a warm HTTP/TLS pool.",
+                    mcp.Schema.parse(MCP_QUERY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "url_context_dry_run",
+                    "Validate a prompt and preview the Gemini generateContent JSON request payload without calling the API.",
+                    mcp.Schema.parse(MCP_DRY_RUN_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_url_context_tool_core.APP_NAME.clone(),
+            gemini_url_context_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini URL Context MCP server over a warm HTTP/TLS pool. Use url_context_query with URLs directly in the prompt; set enable_search=false for URL-only analysis or verbose=true for grounding citations.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env } {
+    try {
+        match call.name {
+            "url_context_query" => {
+                let a = call.decode<McpQueryArgs>()?
+                let out = execute_url_context_query(QueryExec {
+                    prompt: a.prompt,
+                    model: a.model,
+                    enable_search: a.enable_search,
+                    verbose: a.verbose,
+                    text_only: a.text_only,
+                })?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "url_context_dry_run" => {
+                let a = call.decode<McpDryRunArgs>()?
+                let valid_model = gemini_url_context_tool_core.validate_model(a.model) catch {
+                    e => fail CliError { message: e.message }
+                }
+                let payload = gemini_url_context_tool_core.build_generate_content_payload(a.prompt, a.enable_search) catch {
+                    e => fail CliError { message: e.message }
+                }
+                let endpoint = "${gemini_core.BASE_URL_V1BETA}/models/${valid_model}:generateContent"
+                let wrapped = "{\"model\":${gemini_core.json_quote(valid_model)},\"endpoint\":${gemini_core.json_quote(endpoint)},\"payload\":${payload}}"
+                mcp.Tool.Result.text(gemini_core.dump_json_pretty(wrapped))
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

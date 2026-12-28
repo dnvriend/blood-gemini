@@ -1,0 +1,378 @@
+/// CLI help, guide, shared argument parsers, store commands, and query command.
+namespace gemini_file_search_tool_cli
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn has_help_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--help" || args[i] == "-h" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn count_verbose_token(arg: str) -> u64 {
+    if arg == "--verbose" || arg == "-v" { return 1u64 }
+    if arg == "-vv" { return 2u64 }
+    if arg == "-vvv" { return 3u64 }
+    0u64
+}
+
+pub fn next_arg_value(args: [str], idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1u64 >= args.len() {
+        fail CliError { message: "Missing value for ${flag}", exit_code: 2u8 }
+    }
+    args[idx + 1u64].clone()
+}
+
+pub fn parse_u64_flag(raw: str, flag: str) -> u64 fails { CliError } {
+    std.text.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => fail CliError { message: "Invalid integer '${raw}' for ${flag}", exit_code: 2u8 }
+        std.Overflow { .. } => fail CliError { message: "Integer overflow '${raw}' for ${flag}", exit_code: 2u8 }
+    }
+}
+
+pub fn append_verbose(mut stderr: str, verbose: u64, msg: str) {
+    if verbose > 0u64 {
+        if !stderr.is_empty() { stderr.push("\n") }
+        stderr.push("[INFO] ${msg}")
+    }
+}
+
+/// Shared positional + standard option parser (eliminates duplication across store/doc commands).
+pub struct SimpleCmdArgs {
+    pub target: str = ""
+    pub display_name: str = ""
+    pub force: bool = false
+    pub verbose: u64 = 0u64
+    pub api_key: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct SimpleCmdSpec {
+    pub allow_target: bool = true
+    pub allow_force: bool = false
+    pub allow_display_name: bool = false
+    pub default_force: bool = false
+}
+
+pub fn parse_simple_cmd(args: [str], spec: SimpleCmdSpec, target_label: str) -> SimpleCmdArgs fails { CliError } {
+    let out = SimpleCmdArgs { force: spec.default_force }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        let v = count_verbose_token(a)
+        if v > 0u64 { out.verbose = out.verbose + v }
+        else if a == "--json" { () }
+        else if a == "--api-key" { out.api_key = .Some(next_arg_value(args, i, a)?); i = i + 1u64 }
+        else if spec.allow_force && a == "--force" { out.force = true }
+        else if spec.allow_display_name && a == "--display-name" { out.display_name = next_arg_value(args, i, a)?; i = i + 1u64 }
+        else if a.starts_with("-") { fail CliError { message: "Unknown option '${a}'", exit_code: 2u8 } }
+        else if spec.allow_target && out.target.is_empty() { out.target = a.clone() }
+        else { fail CliError { message: "Unexpected argument '${a}'", exit_code: 2u8 } }
+        i = i + 1u64
+    }
+    if spec.allow_target && out.target.is_empty() {
+        fail CliError { message: "Missing required argument ${target_label}", exit_code: 2u8 }
+    }
+    if spec.allow_display_name && out.display_name.is_empty() {
+        fail CliError { message: "Missing required option --display-name", exit_code: 2u8 }
+    }
+    out
+}
+
+pub fn root_help_text() -> str {
+    """
+Usage: gemini-file-search-tool [OPTIONS] COMMAND [ARGS]...
+
+  Gemini File Search Tool - Native Blood CLI & MCP server for Google's
+  fully managed RAG system (Gemini File Search API).
+
+Options:
+  --version, -V   Show version and exit
+  --json          Force JSON output / structured JSON errors
+  --help, -h      Show this message and exit
+
+Commands:
+  create-store    Create a new file search store
+  list-stores     List all file search stores
+  get-store       Get details of a specific file search store
+  update-store    Update a file search store's display name
+  delete-store    Delete a file search store (and clean local cache)
+  list-documents  List all documents in a file search store
+  delete-document Delete a document from a file search store
+  upload          Upload file(s)/globs concurrently to a store (with mtime+SHA256 cache)
+  query           Query documents with natural language, citations & cost tracking
+  sync-cache      Sync pending async (--no-wait) upload operations in parallel
+  flush-cache     Delete local cache file for a store
+  cache-report    Inspect local cache status (pending/errors/completed/all)
+  store           Grouped alias: store create|list|get|update|delete
+  docs            Grouped alias: docs list|delete (also: documents)
+  guide           1-screen agent cheat sheet (flags, exit codes, MCP tools)
+  mcp             Start native stdio MCP server over a warm HTTP/TLS pool
+
+Examples:
+  gemini-file-search-tool list-stores
+  gemini-file-search-tool create-store "research-papers"
+  gemini-file-search-tool upload "src/**/*.py" --store "my-codebase" --dry-run -v
+  gemini-file-search-tool query "How does auth work?" --store "my-codebase" --show-cost
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-file-search-tool — Agent Quick Reference (Blood 0.0.25)
+
+AUTH
+  GOOGLE_API_KEY (preferred) or GEMINI_API_KEY, or --api-key KEY.
+
+COMMANDS (all output clean JSON to stdout; logs to stderr with -v/-vv/-vvv)
+  create-store <name>                          Create store
+  list-stores                                  List stores (auto-paginated)
+  get-store <store>                            Store info + document count
+  update-store <store> --display-name <name>   Rename store (PATCH)
+  delete-store <store> [--force]               Delete store + local cache
+  list-documents --store <store>               List store documents
+  delete-document <doc-name> [--force]         Delete single document
+  upload <paths/globs...> --store <store>      Concurrent upload + local mtime/SHA256 cache
+    [--title T] [--url U] [--file-name F] [--max-tokens 200] [--max-overlap 20]
+    [--num-workers N] [--skip-validation] [--ignore-gitignore] [--dry-run]
+    [--rebuild-cache] [--no-wait]
+  query <prompt> --store|-s <store>            RAG query (default model: gemini-3.8-flash)
+    [--query-model|--model|-m flash|pro|3-flash|3-pro|3.8-flash|<id>]
+    [--enhance-mode generic|code-rag|obsidian] [--enhancement-model M]
+    [--thinking-level minimal|low|medium|high] [--metadata-filter EXPR]
+    [--query-grounding-metadata] [--show-cost] [--show-enhancement] [--dry-run-enhancement]
+  sync-cache --store <store> [--num-workers 4] [--text]
+  cache-report --store <store> [--pending-only|--errors-only|--completed-only|--all] [--text]
+  flush-cache --store <store> [--force]
+
+EXIT CODES
+  0 = success | 1 = API/domain/validation error | 2 = CLI usage error
+
+MCP SERVER (`gemini-file-search-tool mcp`)
+  Tools: store_list, store_create, store_get, store_delete, document_list,
+         document_delete, upload_files, query_store, cache_report, sync_cache
+"""
+}
+
+// ---------------------------------------------------------------------------
+// Store commands
+// ---------------------------------------------------------------------------
+
+pub fn cmd_create_store(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool create-store NAME [-v] [--api-key KEY]" }
+    }
+    let parsed = parse_simple_cmd(args, SimpleCmdSpec {}, "NAME")?
+    let api_key = resolve_api_key(parsed.api_key)?
+    let stderr = ""
+    append_verbose(mut stderr, parsed.verbose, "Creating file search store: ${parsed.target}")
+    let st = api_create_store(api_key, parsed.target)?
+    append_verbose(mut stderr, parsed.verbose, "Successfully created store: ${st.name}")
+    CmdOutcome { stdout: gemini_file_search_tool_core.format_store_json(st), stderr: stderr }
+}
+
+pub fn cmd_list_stores(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool list-stores [-v] [--api-key KEY]" }
+    }
+    let parsed = parse_simple_cmd(args, SimpleCmdSpec { allow_target: false }, "")?
+    let api_key = resolve_api_key(parsed.api_key)?
+    let stderr = ""
+    append_verbose(mut stderr, parsed.verbose, "Listing all file search stores")
+    let stores = api_list_stores(api_key)?
+    append_verbose(mut stderr, parsed.verbose, "Found ${stores.len()} stores")
+    CmdOutcome { stdout: gemini_file_search_tool_core.format_stores_json(stores), stderr: stderr }
+}
+
+pub fn cmd_get_store(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool get-store STORE_NAME [-v] [--api-key KEY]" }
+    }
+    let parsed = parse_simple_cmd(args, SimpleCmdSpec {}, "STORE_NAME")?
+    let api_key = resolve_api_key(parsed.api_key)?
+    let norm = api_resolve_store_name(api_key, parsed.target)?
+    let stderr = ""
+    append_verbose(mut stderr, parsed.verbose, "Getting store: ${norm}")
+    let info = api_get_store(api_key, norm)?
+    if info.document_count is .Some(dc) {
+        append_verbose(mut stderr, parsed.verbose, "Found ${dc} documents in store")
+    }
+    CmdOutcome { stdout: gemini_file_search_tool_core.format_store_json(info), stderr: stderr }
+}
+
+pub fn cmd_update_store(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool update-store STORE_NAME --display-name NAME [-v] [--api-key KEY]" }
+    }
+    let parsed = parse_simple_cmd(args, SimpleCmdSpec { allow_display_name: true }, "STORE_NAME")?
+    let api_key = resolve_api_key(parsed.api_key)?
+    let norm = api_resolve_store_name(api_key, parsed.target)?
+    let stderr = ""
+    append_verbose(mut stderr, parsed.verbose, "Updating store: ${norm}")
+    let info = api_update_store(api_key, norm, parsed.display_name)?
+    append_verbose(mut stderr, parsed.verbose, "Successfully updated store: ${info.name}")
+    CmdOutcome { stdout: gemini_file_search_tool_core.format_store_json(info), stderr: stderr }
+}
+
+pub fn cmd_delete_store(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome { stdout: "Usage: gemini-file-search-tool delete-store STORE_NAME [--force] [-v] [--api-key KEY]" }
+    }
+    let parsed = parse_simple_cmd(args, SimpleCmdSpec { allow_force: true }, "STORE_NAME")?
+    let api_key = resolve_api_key(parsed.api_key)?
+    let norm = api_resolve_store_name(api_key, parsed.target)?
+    let cached = load_store_cache(norm)
+    let stats = gemini_file_search_tool_core.compute_cache_stats(cached)
+    let stderr = ""
+    if stats.total_files > 0u64 {
+        append_verbose(mut stderr, parsed.verbose, "Cache found for store '${parsed.target}': ${stats.total_files} files (${stats.completed} completed, ${stats.pending_operations} pending, ${stats.failed_operations} failed)")
+    }
+    append_verbose(mut stderr, parsed.verbose, "Deleting store: ${norm}")
+    api_delete_store(api_key, norm, parsed.force)?
+    if stats.total_files > 0u64 {
+        let _ = remove_store_cache(norm)
+        append_verbose(mut stderr, parsed.verbose, "Cache removed successfully")
+    }
+    append_verbose(mut stderr, parsed.verbose, "Store deleted successfully")
+    CmdOutcome { stdout: gemini_file_search_tool_core.format_deleted_json(norm), stderr: stderr }
+}
+
+// ---------------------------------------------------------------------------
+// Query command
+// ---------------------------------------------------------------------------
+
+priv struct QueryOpts {
+    prompt: str = ""
+    store_name: str = ""
+    enhance_mode: Option<str> = .None
+    enhancement_model: str = gemini_file_search_tool_core.DEFAULT_MODEL
+    query_model: str = gemini_file_search_tool_core.DEFAULT_MODEL
+    thinking_level: Option<str> = .None
+    metadata_filter: Option<str> = .None
+    verbose: u64 = 0u64
+    include_grounding: bool = false
+    show_cost: bool = false
+    show_enhancement: bool = false
+    dry_run_enhancement: bool = false
+    api_key_opt: Option<str> = .None
+}
+
+priv fn parse_query_args(args: [str]) -> QueryOpts fails { CliError } {
+    let o = QueryOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        let v = count_verbose_token(a)
+        if v > 0u64 { o.verbose = o.verbose + v }
+        else if a == "--json" { () }
+        else if a == "--store" || a == "-s" || a == "--store-name" { o.store_name = next_arg_value(args, i, a)?; i = i + 1u64 }
+        else if a == "--enhance-mode" { o.enhance_mode = .Some(next_arg_value(args, i, a)?); i = i + 1u64 }
+        else if a == "--enhancement-model" { o.enhancement_model = next_arg_value(args, i, a)?; i = i + 1u64 }
+        else if a == "--query-model" || a == "--model" || a == "-m" { o.query_model = next_arg_value(args, i, a)?; i = i + 1u64 }
+        else if a == "--thinking-level" { o.thinking_level = .Some(next_arg_value(args, i, a)?); i = i + 1u64 }
+        else if a == "--metadata-filter" { o.metadata_filter = .Some(next_arg_value(args, i, a)?); i = i + 1u64 }
+        else if a == "--query-grounding-metadata" { o.include_grounding = true }
+        else if a == "--show-cost" { o.show_cost = true }
+        else if a == "--show-enhancement" { o.show_enhancement = true }
+        else if a == "--dry-run-enhancement" { o.dry_run_enhancement = true }
+        else if a == "--api-key" { o.api_key_opt = .Some(next_arg_value(args, i, a)?); i = i + 1u64 }
+        else if a.starts_with("-") { fail CliError { message: "Unknown option '${a}'", exit_code: 2u8 } }
+        else if o.prompt.is_empty() { o.prompt = a.clone() }
+        else { fail CliError { message: "Unexpected argument '${a}'", exit_code: 2u8 } }
+        i = i + 1u64
+    }
+    if o.prompt.is_empty() { fail CliError { message: "Missing required argument PROMPT", exit_code: 2u8 } }
+    if o.store_name.is_empty() { fail CliError { message: "Missing required option --store", exit_code: 2u8 } }
+    o
+}
+
+priv fn safe_estimate_cost(usage: gemini_file_search_tool_core.UsageMetadata, model: str) -> Option<gemini_file_search_tool_core.CostEstimate> {
+    gemini_file_search_tool_core.estimate_cost(usage, model) catch {
+        gemini_file_search_tool_core.FsError { .. } => .None
+    }
+}
+
+pub fn cmd_query(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if has_help_flag(args) {
+        return CmdOutcome {
+            stdout: "Usage: gemini-file-search-tool query PROMPT --store|-s STORE [--query-model|-m MODEL] [--enhance-mode generic|code-rag|obsidian] [--enhancement-model MODEL] [--thinking-level minimal|low|medium|high] [--metadata-filter EXPR] [--query-grounding-metadata] [--show-cost] [--show-enhancement] [--dry-run-enhancement] [-v|-vv|-vvv]",
+        }
+    }
+    let o = parse_query_args(args)?
+    let api_key = resolve_api_key(o.api_key_opt)?
+    let norm = api_resolve_store_name(api_key, o.store_name)?
+    let stderr = ""
+    let effective_prompt = o.prompt.clone()
+    let enh_info: Option<gemini_file_search_tool_core.EnhancementInfo> = .None
+    let enh_cost: Option<gemini_file_search_tool_core.CostEstimate> = .None
+
+    if o.enhance_mode is .Some(raw_mode) {
+        let mode = gemini_file_search_tool_core.validate_enhance_mode(raw_mode) catch {
+            e => fail CliError { message: e.message, exit_code: 2u8 }
+        }
+        let emodel = gemini_file_search_tool_core.resolve_model(o.enhancement_model)
+        append_verbose(mut stderr, o.verbose, "Enhancement mode: ${mode} (${emodel})")
+        let (enhanced, e_usage) = api_enhance_query(ApiEnhanceRequest {
+            api_key: api_key.clone(),
+            prompt: o.prompt.clone(),
+            mode: mode.clone(),
+            model: emodel.clone(),
+        })?
+        effective_prompt = enhanced.clone()
+        let info = gemini_file_search_tool_core.EnhancementInfo {
+            original_query: o.prompt.clone(),
+            enhanced_query: enhanced.clone(),
+            mode: mode,
+            model: emodel.clone(),
+            usage: e_usage,
+        }
+        if o.show_enhancement || o.verbose > 0u64 {
+            append_verbose(mut stderr, 1u64, "Enhanced query: \"${enhanced}\"")
+        }
+        if o.show_cost {
+            enh_cost = safe_estimate_cost(e_usage, emodel)
+        }
+        if o.dry_run_enhancement {
+            let out = gemini_file_search_tool_core.format_dry_run_enhancement_json(info, enh_cost, o.show_cost)
+            return CmdOutcome { stdout: out, stderr: stderr }
+        }
+        enh_info = .Some(info)
+    }
+
+    let qmodel = gemini_file_search_tool_core.resolve_model(o.query_model)
+    append_verbose(mut stderr, o.verbose, "Querying store '${norm}' with model '${qmodel}'")
+    let resp = api_query_store(ApiQueryRequest {
+        api_key: api_key,
+        store_name: norm,
+        prompt: effective_prompt,
+        model: qmodel.clone(),
+        metadata_filter: o.metadata_filter,
+        include_grounding: o.include_grounding,
+        thinking_level: o.thinking_level,
+    })?
+    if resp.usage.present {
+        append_verbose(mut stderr, o.verbose, "Query tokens: ${resp.usage.prompt_tokens} prompt + ${resp.usage.candidates_tokens} candidates = ${resp.usage.total_tokens} total")
+    }
+    let q_cost: Option<gemini_file_search_tool_core.CostEstimate> = if o.show_cost {
+        safe_estimate_cost(resp.usage, qmodel)
+    } else {
+        .None
+    }
+    append_verbose(mut stderr, o.verbose, "Query completed successfully")
+    let fmt_opts = gemini_file_search_tool_core.QueryFormatOptions {
+        include_grounding: o.include_grounding,
+        show_cost: o.show_cost,
+    }
+    let out = gemini_file_search_tool_core.format_query_result_json(resp, fmt_opts, enh_info, enh_cost, q_cost)
+    CmdOutcome { stdout: out, stderr: stderr }
+}

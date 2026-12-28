@@ -1,0 +1,282 @@
+/// Native stdio MCP server with warm HTTP/TLS connection pooling across decisions.
+namespace gemini_decision_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpNoulArgs {
+    instructions: str
+    input: str = ""
+    images: Vec<str> = []
+    files: Vec<str> = []
+    resolution: str = ""
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 84u64
+    bg: str = "#ffffff"
+    true_desc: str = ""
+    false_desc: str = ""
+    threshold: f64 = -1.0
+    max_prob: f64 = -1.0
+    min_confidence: f64 = -1.0
+    model: str = "gemini-decision-2"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpChoiceArgs {
+    instructions: str
+    options: Vec<str>
+    input: str = ""
+    images: Vec<str> = []
+    files: Vec<str> = []
+    resolution: str = ""
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 84u64
+    bg: str = "#ffffff"
+    expect: Vec<str> = []
+    min_confidence: f64 = -1.0
+    model: str = "gemini-decision-2"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpScoreArgs {
+    instructions: str
+    levels: Vec<str>
+    input: str = ""
+    images: Vec<str> = []
+    files: Vec<str> = []
+    resolution: str = ""
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 84u64
+    bg: str = "#ffffff"
+    min_score: f64 = -1.0
+    max_score: f64 = -1.0
+    min_confidence: f64 = -1.0
+    model: str = "gemini-decision-2"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpGateArgs {
+    policy: str
+    input: str = ""
+    images: Vec<str> = []
+    files: Vec<str> = []
+    resolution: str = ""
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 84u64
+    bg: str = "#ffffff"
+    model: str = ""
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPricingArgs {
+    tokens: u64 = 1_000u64
+    requests: u64 = 1u64
+    model: str = "gemini-decision-2"
+}
+
+const MCP_NOUL_SCHEMA: str = r#"{"type":"object","properties":{"instructions":{"type":"string","description":"Yes/no question instructions."},"input":{"type":"string","description":"Inline text input."},"images":{"type":"array","items":{"type":"string"},"description":"Image paths/URLs or Label=path entries."},"files":{"type":"array","items":{"type":"string"},"description":"Text file paths or Label=path entries."},"resolution":{"type":"string","description":"low, medium, high, or ultra_high."},"max_dim":{"type":"integer","description":"Downscale images to this max pixel dimension as JPEG 4:2:0 (e.g. 1024)."},"jpeg_quality":{"type":"integer","description":"JPEG quality 1-100 when max_dim > 0 (default 84)."},"bg":{"type":"string","description":"Hex RGB background for RGBA flattening (default #ffffff)."},"true_desc":{"type":"string"},"false_desc":{"type":"string"},"threshold":{"type":"number"},"max_prob":{"type":"number"},"min_confidence":{"type":"number"},"model":{"type":"string"}},"required":["instructions"],"additionalProperties":false}"#
+
+const MCP_CHOICE_SCHEMA: str = r#"{"type":"object","properties":{"instructions":{"type":"string","description":"Multiple-choice question instructions."},"options":{"type":"array","items":{"type":"string"},"description":"2-255 options in key=description format."},"input":{"type":"string"},"images":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"string"}},"resolution":{"type":"string"},"max_dim":{"type":"integer"},"jpeg_quality":{"type":"integer"},"bg":{"type":"string"},"expect":{"type":"array","items":{"type":"string"}},"min_confidence":{"type":"number"},"model":{"type":"string"}},"required":["instructions","options"],"additionalProperties":false}"#
+
+const MCP_SCORE_SCHEMA: str = r#"{"type":"object","properties":{"instructions":{"type":"string","description":"Rubric scoring question instructions."},"levels":{"type":"array","items":{"type":"string"},"description":"2-255 ordered rubric level descriptions from lowest to highest."},"input":{"type":"string"},"images":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"string"}},"resolution":{"type":"string"},"max_dim":{"type":"integer"},"jpeg_quality":{"type":"integer"},"bg":{"type":"string"},"min_score":{"type":"number"},"max_score":{"type":"number"},"min_confidence":{"type":"number"},"model":{"type":"string"}},"required":["instructions","levels"],"additionalProperties":false}"#
+
+const MCP_GATE_SCHEMA: str = r#"{"type":"object","properties":{"policy":{"type":"string","description":"Built-in policy name (shell-readonly, terraform-plan, git-diff, blender-ref-compare, narration-qa, video-flicker-qa) or path to JSON policy."},"input":{"type":"string"},"images":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"string"}},"resolution":{"type":"string"},"max_dim":{"type":"integer"},"jpeg_quality":{"type":"integer"},"bg":{"type":"string"},"model":{"type":"string"}},"required":["policy"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+const MCP_PRICING_SCHEMA: str = r#"{"type":"object","properties":{"tokens":{"type":"integer","description":"Estimated input tokens per request (default 1000)."},"requests":{"type":"integer","description":"Number of requests (default 1)."},"model":{"type":"string","description":"gemini-decision-2 or gemini-decision-1."}},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "decide_noul",
+                    "Evaluate a calibrated yes/no (noul) decision with Gemini Decision 2 over text, files, or images (zero output tokens, warm TLS pool).",
+                    mcp.Schema.parse(MCP_NOUL_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "decide_choice",
+                    "Classify text/files/images into 2-255 keyed options with calibrated probabilities.",
+                    mcp.Schema.parse(MCP_CHOICE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "decide_score",
+                    "Rate text/files/images on an ordered rubric scale (0..N-1) with spread-aware confidence.",
+                    mcp.Schema.parse(MCP_SCORE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "decide_gate",
+                    "Run a built-in or local policy pack (shell-readonly, terraform-plan, git-diff, blender-ref-compare, narration-qa, video-flicker-qa) returning PASS/FAIL/ESCALATE and per-check scores.",
+                    mcp.Schema.parse(MCP_GATE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "policy_list",
+                    "List all available built-in and local decision policy packs.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "pricing_estimate",
+                    "Estimate USD cost offline ($0.10/1M input tokens, $0 output tokens).",
+                    mcp.Schema.parse(MCP_PRICING_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_decision_tool_core.APP_NAME.clone(),
+            gemini_decision_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Calibrated zero-output-token Gemini Decisions API v2.0 (gemini-decision-2) over a warm HTTP/TLS pool. Use decide_gate for policy packs, decide_noul/choice/score for ad-hoc checks, and pass max_dim=1024 for images to avoid HTTP 413.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail ApiError { message: message }
+        mcp.stdio.Error { message, .. } => fail ApiError { message: message }
+    }
+}
+
+priv fn mcp_input_flags(
+    input: str,
+    images: [str],
+    files: [str],
+    resolution: str,
+    max_dim: u64,
+    jpeg_quality: u64,
+    bg: str,
+) -> InputFlags fails { ApiError } {
+    let res: Option<gemini_decision_tool_core.MediaResolution> = if resolution.is_empty() {
+        Option.None
+    } else {
+        Option.Some(gemini_decision_tool_core.MediaResolution.parse(resolution) catch {
+            e => fail ApiError { message: e.message }
+        })
+    }
+    let rgb = gemini_decision_tool_core.parse_hex_rgb(bg) catch {
+        e => fail ApiError { message: e.message }
+    }
+    let imgs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < images.len() { imgs.push(images[i].clone()); i = i + 1u64 }
+    let fls: Vec<str> = []
+    let j: u64 = 0u64
+    while j < files.len() { fls.push(files[j].clone()); j = j + 1u64 }
+    InputFlags {
+        text: if input.is_empty() { Option.None } else { Option.Some(input.clone()) },
+        text_files: fls,
+        use_stdin: false,
+        images: imgs,
+        resolution: res,
+        prep: ImagePrepOptions {
+            max_dim: max_dim.to_u32(),
+            jpeg_quality: jpeg_quality.to_u32(),
+            bg_rgb: rgb,
+        },
+    }
+}
+
+priv fn mcp_execute_single(
+    model_str: str,
+    inp: InputFlags,
+    question_spec_json: str,
+) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let input_json = collect_inputs_json(inp, false)?
+    let q_json = gemini_decision_tool_core.single_question_map_json("decision", question_spec_json)
+    let model = gemini_decision_tool_core.Model.parse(model_str) catch { e => fail ApiError { message: e.message } }
+    let payload = gemini_decision_tool_core.build_decision_payload_json(model, input_json, q_json)
+    if gemini_decision_tool_core.validate_decision_payload_json(payload) is .Some(err) {
+        fail ApiError { message: err }
+    }
+    let key = resolve_api_key(.None)?
+    let resp = post_decision(key, payload)?
+    mcp.Tool.Result.text(resp.encode())
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match call.name {
+            "decide_noul" => {
+                let a = call.decode<McpNoulArgs>()?
+                let inp = mcp_input_flags(a.input, a.images, a.files, a.resolution, a.max_dim, a.jpeg_quality, a.bg)?
+                let q_spec = gemini_decision_tool_core.noul_question_json(
+                    a.instructions,
+                    if a.true_desc.is_empty() { .None } else { .Some(a.true_desc) },
+                    if a.false_desc.is_empty() { .None } else { .Some(a.false_desc) },
+                )
+                mcp_execute_single(a.model, inp, q_spec)?
+            }
+            "decide_choice" => {
+                let a = call.decode<McpChoiceArgs>()?
+                let inp = mcp_input_flags(a.input, a.images, a.files, a.resolution, a.max_dim, a.jpeg_quality, a.bg)?
+                let opts: Vec<(str, str)> = []
+                let i: u64 = 0u64
+                while i < a.options.len() {
+                    let p = gemini_decision_tool_core.parse_choice_option(a.options[i]) catch { e => fail ApiError { message: e.message } }
+                    opts.push(p)
+                    i = i + 1u64
+                }
+                let q_spec = gemini_decision_tool_core.choice_question_json(a.instructions, opts)
+                mcp_execute_single(a.model, inp, q_spec)?
+            }
+            "decide_score" => {
+                let a = call.decode<McpScoreArgs>()?
+                let inp = mcp_input_flags(a.input, a.images, a.files, a.resolution, a.max_dim, a.jpeg_quality, a.bg)?
+                let q_spec = gemini_decision_tool_core.score_question_json(a.instructions, a.levels)
+                mcp_execute_single(a.model, inp, q_spec)?
+            }
+            "decide_gate" => {
+                let a = call.decode<McpGateArgs>()?
+                let pack = load_policy(a.policy)?
+                let inp = mcp_input_flags(a.input, a.images, a.files, a.resolution, a.max_dim, a.jpeg_quality, a.bg)?
+                let input_json = collect_inputs_json(inp, false)?
+                let q_val = pack.get("questions") catch { std.NotFound { .. } => fail ApiError { message: "policy missing questions" } }
+                let rules_val = pack.get("rules") catch { std.NotFound { .. } => std.json.Value.Null }
+                let model = if !a.model.is_empty() {
+                    gemini_decision_tool_core.Model.parse(a.model) catch { e => fail ApiError { message: e.message } }
+                } else {
+                    match pack.get_view("model") {
+                        .Some(mv) => gemini_decision_tool_core.Model.parse(mv.as_str() ?? "gemini-decision-2") catch { gemini_decision_tool_core.CoreError { .. } => gemini_decision_tool_core.Model.Decision2 },
+                        .None => gemini_decision_tool_core.Model.Decision2,
+                    }
+                }
+                let payload = gemini_decision_tool_core.build_decision_payload_json(model, input_json, q_val.encode())
+                if gemini_decision_tool_core.validate_decision_payload_json(payload) is .Some(err) {
+                    fail ApiError { message: err }
+                }
+                let key = resolve_api_key(.None)?
+                let resp = post_decision(key, payload)?
+                let (verdict, checks) = gemini_decision_tool_core.evaluate_policy_gates(resp, rules_val)
+                let usage_s = match resp.get_view("usage") { .Some(uv) => uv.encode(), .None => "{}" }
+                let out = "{\"policy\":${gemini_decision_tool_core.json_quote(a.policy)},\"verdict\":${gemini_decision_tool_core.json_quote(verdict.as_str())},\"checks\":${std.json.encode(checks)},\"usage\":${usage_s}}"
+                mcp.Tool.Result.text(out)
+            }
+            "policy_list" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                let out = cmd_policy(["list", "--json"])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "pricing_estimate" => {
+                let a = call.decode<McpPricingArgs>()?
+                let model = gemini_decision_tool_core.Model.parse(a.model) catch { e => fail ApiError { message: e.message } }
+                let line = gemini_decision_tool_core.format_pricing_cost(model, a.tokens, a.requests)
+                mcp.Tool.Result.text(line)
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        ApiError { message } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

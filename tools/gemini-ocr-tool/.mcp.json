@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-ocr-tool": {
+      "command": "gemini-ocr-tool",
+      "args": ["mcp"]
+    }
+  }
+}

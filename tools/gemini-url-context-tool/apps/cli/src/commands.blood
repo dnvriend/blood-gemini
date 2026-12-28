@@ -1,0 +1,288 @@
+/// CLI commands for gemini-url-context-tool: query, guide, and help text.
+namespace gemini_url_context_tool_cli
+
+pub struct CliError {
+    pub message: str
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub struct QueryExec {
+    pub prompt: str
+    pub model: str = gemini_url_context_tool_core.DEFAULT_MODEL
+    pub enable_search: bool = true
+    pub verbose: bool = false
+    pub text_only: bool = false
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value" }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail CliError {
+            message: "No input from stdin.\nPipe input to the command:\n  echo 'your prompt' | gemini-url-context-tool query --stdin\nOr provide prompt as argument:\n  gemini-url-context-tool query 'your prompt'",
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Failed to read stdin" }
+        }
+        if n == 0u64 { break }
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "Stdin input is not valid UTF-8" }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail CliError {
+            message: "Stdin input is empty.\nProvide non-empty input:\n  echo 'your prompt' | gemini-url-context-tool query --stdin",
+        }
+    }
+    trimmed
+}
+
+pub struct QueryFlags {
+    pub prompt: Option<str> = .None
+    pub use_stdin: bool = false
+    pub no_search_tool: bool = false
+    pub verbose: bool = false
+    pub text_only: bool = false
+    pub model: str = gemini_url_context_tool_core.DEFAULT_MODEL
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+priv fn apply_bool_flag(mut f: QueryFlags, raw: str) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--stdin" || raw == "-s" { f.use_stdin = true; return true }
+    if raw == "--no-search-tool" { f.no_search_tool = true; return true }
+    if raw == "--verbose" || raw == "-v" { f.verbose = true; return true }
+    if raw == "--text" || raw == "-t" { f.text_only = true; return true }
+    if raw == "--json" { f.text_only = false; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    false
+}
+
+priv fn apply_value_or_positional(mut f: QueryFlags, args: [str], mut i: u64) fails { CliError } {
+    let raw = args[i]
+    let (flag, iv) = split_eq(raw)
+    if flag == "--format" {
+        let v = take_val(args, mut i, flag, iv)?
+        if v == "json" { f.text_only = false }
+        else if v == "text" { f.text_only = true }
+        else { fail CliError { message: "Unsupported --format '${v}' (use json or text)" } }
+        return
+    }
+    if flag == "--model" || flag == "-m" {
+        f.model = take_val(args, mut i, flag, iv)?
+        return
+    }
+    if flag == "--api-key" {
+        f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        return
+    }
+    if raw.starts_with("-") && raw != "-" {
+        fail CliError { message: "Unknown option: ${raw}" }
+    }
+    if f.prompt is .Some(_) {
+        fail CliError { message: "Unexpected extra argument '${raw}' (wrap multi-word prompts in quotes)" }
+    }
+    f.prompt = .Some(raw.clone())
+}
+
+pub fn parse_query_flags(args: [str]) -> QueryFlags fails { CliError } {
+    let f = QueryFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !apply_bool_flag(mut f, args[i]) {
+            apply_value_or_positional(mut f, args, mut i)?
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub fn execute_url_context_query(req: QueryExec) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let valid_model = gemini_url_context_tool_core.validate_model(req.model) catch {
+        e => fail CliError { message: e.message }
+    }
+    let payload = gemini_url_context_tool_core.build_generate_content_payload(req.prompt, req.enable_search) catch {
+        e => fail CliError { message: e.message }
+    }
+    if req.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    let key = gemini_client.resolve_api_key(req.api_key, false) catch {
+        _ => fail CliError {
+            message: "GEMINI_API_KEY environment variable is required.\nSet it with: export GEMINI_API_KEY='your-api-key'\nGet an API key from: https://aistudio.google.com/app/apikey",
+        }
+    }
+    let resp = gemini_client.generate_content(gemini_client.GeminiConfig.default(), key, valid_model, payload) catch {
+        e => fail CliError {
+            message: "Query failed: ${e.message}\nCheck your API key and network connection.\nVerify API key is set: echo $$GEMINI_API_KEY",
+        }
+    }
+    let result = gemini_url_context_tool_core.extract_query_result(
+        resp,
+        gemini_url_context_tool_core.ExtractOptions {
+            verbose: req.verbose,
+            enable_search: req.enable_search,
+        },
+    )
+    let formatted = gemini_url_context_tool_core.format_output(
+        result,
+        gemini_url_context_tool_core.FormatOptions {
+            text_only: req.text_only,
+            verbose: req.verbose,
+            search_enabled: req.enable_search,
+        },
+    )
+    let logs: Vec<str> = []
+    if req.verbose {
+        logs.push("[INFO] Querying with model '${valid_model}' and URL context tool")
+        if req.enable_search {
+            logs.push("[INFO] Google Search tool enabled")
+        } else {
+            logs.push("[INFO] Google Search tool disabled")
+        }
+        logs.push("[INFO] Query completed successfully")
+    }
+    CmdOutcome {
+        stdout: formatted,
+        stderr: std.text.join(logs, "\n"),
+    }
+}
+
+pub fn cmd_query(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    let f = parse_query_flags(args)?
+    if f.show_help {
+        return CmdOutcome { stdout: query_help_text() }
+    }
+    if f.use_stdin && f.prompt is .Some(_) {
+        fail CliError {
+            message: "Cannot specify both PROMPT argument and --stdin flag.\nChoose one:\n  gemini-url-context-tool query 'your prompt'\n  echo 'your prompt' | gemini-url-context-tool query --stdin",
+        }
+    }
+    let prompt_text = if f.use_stdin {
+        read_all_stdin()?
+    } else if f.prompt is .Some(p) {
+        p
+    } else {
+        fail CliError {
+            message: "PROMPT argument is required.\nProvide a prompt:\n  gemini-url-context-tool query 'your prompt here'\nOr read from stdin:\n  echo 'your prompt' | gemini-url-context-tool query --stdin\nFor help:\n  gemini-url-context-tool query --help",
+        }
+    }
+    execute_url_context_query(QueryExec {
+        prompt: prompt_text,
+        model: f.model,
+        enable_search: !f.no_search_tool,
+        verbose: f.verbose,
+        text_only: f.text_only,
+        api_key: f.api_key,
+        dry_run: f.dry_run,
+    })?
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-url-context-tool — Native Blood CLI & MCP server for Gemini URL Context
+
+Usage:
+  gemini-url-context-tool [OPTIONS] COMMAND [ARGS]...
+
+Options:
+  --version, -V   Show version and exit
+  --help, -h      Show this message and exit
+
+Commands:
+  query           Query Gemini with URL context tool
+  guide           Print 1-screen agent cheat sheet
+  mcp             Run native stdio MCP server with warm HTTP/TLS pool
+
+Examples:
+  gemini-url-context-tool query "Compare https://example.com/page1 and https://example.com/page2"
+  echo "Analyze https://example.com/doc.pdf" | gemini-url-context-tool query --stdin
+  gemini-url-context-tool query "Summarize https://example.com" --text
+  gemini-url-context-tool guide
+"""
+}
+
+pub fn query_help_text() -> str {
+    """
+Usage: gemini-url-context-tool query [PROMPT] [OPTIONS]
+
+Query Gemini with URL context tool. URLs included directly in PROMPT are
+automatically extracted and retrieved by the model.
+
+Options:
+  -s, --stdin           Read prompt from stdin for pipeline integration
+  --no-search-tool      Disable Google Search tool (URL context only)
+  -v, --verbose         Include grounding_metadata and log [INFO] lines to stderr
+  -t, --text            Output plain text instead of JSON
+  -m, --model NAME      Gemini model name (default: gemini-2.5-flash)
+  --api-key KEY         Override GEMINI_API_KEY / GOOGLE_API_KEY
+  --json                Emit JSON output (and structured JSON errors on failure)
+  --format FMT          Output format: json (default) or text
+  --dry-run             Print generateContent JSON payload without calling API
+  -h, --help            Show this message and exit
+
+Examples:
+  gemini-url-context-tool query "Summarize https://example.com"
+  gemini-url-context-tool query "Extract pricing from https://example.com" --no-search-tool
+  gemini-url-context-tool query "Summarize https://example.com" --verbose
+  gemini-url-context-tool query "What are the key points in https://example.com" --text
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-url-context-tool — Agent Cheat Sheet
+===========================================
+Auth     : GEMINI_API_KEY (preferred) or GOOGLE_API_KEY env var, or --api-key
+Model    : gemini-2.5-flash (default; override with --model)
+Tools    : url_context (always enabled) + google_search (enabled by default;
+           disable with --no-search-tool)
+Output   : JSON by default (response_text, url_context_metadata, and with
+           --verbose + search enabled: grounding_metadata). Pass --text / -t
+           for plain text only. Logs go to stderr.
+Exit     : 0 = success, 1 = validation / API / usage error
+Commands : query [PROMPT] [--stdin] [--no-search-tool] [--verbose] [--text] [--dry-run]
+           mcp (stdio MCP server: url_context_query, url_context_dry_run)
+"""
+}

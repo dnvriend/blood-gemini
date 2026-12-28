@@ -1,0 +1,432 @@
+/// Command handlers for decide, policy, and pricing subcommands.
+namespace gemini_decision_tool_cli
+
+pub struct CmdOutcome {
+    pub exit_code: u8
+    pub stdout: str
+}
+
+priv fn ok_out(s: str) -> CmdOutcome {
+    CmdOutcome { exit_code: gemini_decision_tool_core.EXIT_PASS, stdout: s.clone() }
+}
+
+priv fn build_single_rule_json(f: DecideFlags) -> Option<str> {
+    let parts: Vec<str> = []
+    if f.threshold is .Some(v) { parts.push("\"min_noul\":${v}") }
+    if f.max_prob is .Some(v) { parts.push("\"max_noul\":${v}") }
+    if f.min_score is .Some(v) { parts.push("\"min_score\":${v}") }
+    if f.max_score is .Some(v) { parts.push("\"max_score\":${v}") }
+    if f.min_confidence is .Some(v) { parts.push("\"min_confidence\":${v}") }
+    if !f.expect.is_empty() {
+        let arr: Vec<str> = []
+        let i: u64 = 0u64
+        while i < f.expect.len() {
+            arr.push(gemini_decision_tool_core.json_quote(f.expect[i]))
+            i = i + 1u64
+        }
+        parts.push("\"allowed_choices\":[${std.text.join(arr, ",")}]")
+    }
+    if parts.is_empty() { return .None }
+    .Some("{${gemini_decision_tool_core.json_quote(f.key)}:{${std.text.join(parts, ",")}}}")
+}
+
+priv fn format_decision_stdout(
+    response: std.json.Value,
+    json_output: bool,
+    value_only: bool,
+    single_key: Option<str>,
+) -> str {
+    if json_output {
+        return gemini_decision_tool_core.dump_json_pretty(response.encode())
+    }
+    if value_only {
+        if single_key is .Some(k) {
+            let answers = response.get("answers") catch { std.NotFound { .. } => std.json.Value.Null }
+            if answers.get_view(k) is .Some(ans) {
+                if ans.is_object() {
+                    return gemini_decision_tool_core.extract_answer_value(ans.clone())
+                }
+            }
+        }
+    }
+    let lines = gemini_decision_tool_core.format_answers(response)
+    if gemini_decision_tool_core.format_usage(response) is .Some(u) {
+        lines.push(u)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn execute_single_decision(
+    model: gemini_decision_tool_core.Model,
+    input_json: str,
+    questions_json: str,
+    api_key: Option<str>,
+    json_output: bool,
+    dry_run: bool,
+    value_only: bool,
+    single_key: Option<str>,
+    gate_rules_json: Option<str>,
+) -> CmdOutcome needs { http.Client, std.sys.Env } fails { ApiError } {
+    let payload = gemini_decision_tool_core.build_decision_payload_json(model, input_json, questions_json)
+    if gemini_decision_tool_core.validate_decision_payload_json(payload) is .Some(err) {
+        fail ApiError { message: err }
+    }
+    if dry_run {
+        return ok_out(gemini_decision_tool_core.dump_json_pretty(payload))
+    }
+    let key = resolve_api_key(api_key)?
+    let resp = post_decision(key, payload)?
+    let exit_code = gemini_decision_tool_core.EXIT_PASS
+    if gate_rules_json is .Some(rj) {
+        let rules_val = std.json.Value.parse(rj) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let (verdict, _) = gemini_decision_tool_core.evaluate_policy_gates(resp, rules_val)
+        exit_code = gemini_decision_tool_core.verdict_to_exit_code(verdict)
+    }
+    CmdOutcome {
+        exit_code: exit_code,
+        stdout: format_decision_stdout(resp, json_output, value_only, single_key),
+    }
+}
+
+priv fn resolve_spec_model(override_m: Option<gemini_decision_tool_core.Model>, doc: std.json.Value) -> gemini_decision_tool_core.Model fails { ApiError } {
+    if override_m is .Some(m) { return m }
+    if doc.get_view("model") is .Some(mv) {
+        if mv.as_str() is .Some(ms) {
+            return gemini_decision_tool_core.Model.parse(ms) catch {
+                e => fail ApiError { message: e.message }
+            }
+        }
+    }
+    .Decision2
+}
+
+priv fn extract_questions_json(doc: std.json.Value) -> str fails { ApiError } {
+    match doc.get_view("questions") {
+        .Some(qv) => {
+            if !qv.is_object() {
+                fail ApiError { message: "spec JSON must include a 'questions' object" }
+            }
+            qv.encode()
+        }
+        .None => fail ApiError { message: "spec JSON must include a 'questions' object" },
+    }
+}
+
+priv fn extract_rules_value(doc: std.json.Value) -> std.json.Value {
+    let r = doc.get("rules") catch { std.NotFound { .. } => std.json.Value.Null }
+    if r.is_object() { r } else { std.json.Value.Null }
+}
+
+priv fn execute_from_flags(
+    f: DecideFlags,
+    question_spec_json: str,
+) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let input_json = collect_inputs_json(f.input, true)?
+    let q_json = gemini_decision_tool_core.single_question_map_json(f.key, question_spec_json)
+    let rule_json = build_single_rule_json(f)
+    let model = f.model ?? gemini_decision_tool_core.Model.Decision2
+    execute_single_decision(
+        model,
+        input_json,
+        q_json,
+        f.input.api_key,
+        f.json_output,
+        f.dry_run,
+        f.value_only,
+        .Some(f.key.clone()),
+        rule_json,
+    )?
+}
+
+pub fn cmd_decide_noul(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <instructions>" } }
+    let q_spec = gemini_decision_tool_core.noul_question_json(f.positionals[0u64], f.true_desc, f.false_desc)
+    execute_from_flags(f, q_spec)?
+}
+
+pub fn cmd_decide_choice(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <instructions>" } }
+    if f.options.is_empty() { fail ApiError { message: "missing required option: --option/-o key=description (repeat 2-255 times)" } }
+    let parsed_opts: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    while i < f.options.len() {
+        let pair = gemini_decision_tool_core.parse_choice_option(f.options[i]) catch {
+            e => fail ApiError { message: e.message }
+        }
+        parsed_opts.push(pair)
+        i = i + 1u64
+    }
+    let q_spec = gemini_decision_tool_core.choice_question_json(f.positionals[0u64], parsed_opts)
+    execute_from_flags(f, q_spec)?
+}
+
+pub fn cmd_decide_score(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <instructions>" } }
+    if f.levels.is_empty() { fail ApiError { message: "missing required option: --level/-l <description> (repeat 2-255 times)" } }
+    let q_spec = gemini_decision_tool_core.score_question_json(f.positionals[0u64], f.levels)
+    execute_from_flags(f, q_spec)?
+}
+
+pub fn cmd_decide_run(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <spec.json|->" } }
+    let spec_path = f.positionals[0u64]
+    let raw = if spec_path == "-" {
+        read_all_stdin()?
+    } else {
+        read_text_or_err(spec_path, "spec")?
+    }
+    let parsed = std.json.Value.parse(raw) catch {
+        e => fail ApiError { message: "invalid JSON in spec '${spec_path}': ${e}" }
+    }
+    if !parsed.is_object() {
+        fail ApiError { message: "spec JSON must be an object with 'questions' (and optional 'input', 'model')" }
+    }
+    let q_json = extract_questions_json(parsed)?
+    let input_json = if has_any_cli_input(f.input) {
+        collect_inputs_json(f.input, false)?
+    } else {
+        match parsed.get_view("input") {
+            .Some(iv) => {
+                if iv.is_str() || iv.is_array() { iv.encode() }
+                else if iv.is_object() { "[${iv.encode()}]" }
+                else { fail ApiError { message: "spec 'input' must be a string, content object, or list of content objects" } }
+            }
+            .None => "\"\"",
+        }
+    }
+    let model = resolve_spec_model(f.model, parsed)?
+    execute_single_decision(model, input_json, q_json, f.input.api_key, f.json_output, f.dry_run, false, .None, .None)?
+}
+
+pub fn cmd_decide_gate(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <policy>" } }
+    let policy_arg = f.positionals[0u64]
+    let pack = load_policy(policy_arg)?
+    let q_json = extract_questions_json(pack)?
+    let rules_val = extract_rules_value(pack)
+    let input_json = collect_inputs_json(f.input, true)?
+    let model = resolve_spec_model(f.model, pack)?
+    let payload = gemini_decision_tool_core.build_decision_payload_json(model, input_json, q_json)
+    if gemini_decision_tool_core.validate_decision_payload_json(payload) is .Some(err) {
+        fail ApiError { message: err }
+    }
+    if f.dry_run {
+        return ok_out(gemini_decision_tool_core.dump_json_pretty(payload))
+    }
+    let key = resolve_api_key(f.input.api_key)?
+    let resp = post_decision(key, payload)?
+    let (verdict, checks) = gemini_decision_tool_core.evaluate_policy_gates(resp, rules_val)
+    let exit_code = gemini_decision_tool_core.verdict_to_exit_code(verdict)
+    let policy_name = match pack.get_view("name") {
+        .Some(nv) => nv.as_str() ?? policy_arg.clone(),
+        .None => policy_arg.clone(),
+    }
+    let stdout = if f.hook_format is .Some(hf) {
+        if hf != "claude" {
+            fail ApiError { message: "unsupported --hook-format '${hf}' (supported: claude)" }
+        }
+        let hook = gemini_decision_tool_core.format_claude_hook_output(verdict, checks)
+        gemini_decision_tool_core.dump_json_pretty(std.json.encode(hook))
+    } else if f.json_output {
+        let usage_s = match resp.get_view("usage") {
+            .Some(uv) => uv.encode(),
+            .None => "{}",
+        }
+        let out = "{\"policy\":${gemini_decision_tool_core.json_quote(policy_name)},\"verdict\":${gemini_decision_tool_core.json_quote(verdict.as_str())},\"checks\":${std.json.encode(checks)},\"usage\":${usage_s}}"
+        gemini_decision_tool_core.dump_json_pretty(out)
+    } else {
+        let lines = gemini_decision_tool_core.format_gate_report(verdict, checks)
+        if gemini_decision_tool_core.format_usage(resp) is .Some(u) {
+            lines.push(u)
+        }
+        std.text.join(lines, "\n")
+    }
+    CmdOutcome { exit_code: exit_code, stdout: stdout }
+}
+
+pub fn cmd_decide_batch(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let f = parse_decide_flags(args)?
+    if f.show_help { return ok_out(decide_help_text()) }
+    if f.positionals.is_empty() { fail ApiError { message: "missing required argument: <policy>" } }
+    let policy_arg = f.positionals[0u64]
+    let targets: Vec<str> = []
+    let ti: u64 = 1u64
+    while ti < f.positionals.len() {
+        targets.push(f.positionals[ti].clone())
+        ti = ti + 1u64
+    }
+    let pack = load_policy(policy_arg)?
+    let q_json = extract_questions_json(pack)?
+    let rules_val = extract_rules_value(pack)
+    let model = resolve_spec_model(f.model, pack)?
+    let policy_name = match pack.get_view("name") {
+        .Some(nv) => nv.as_str() ?? policy_arg.clone(),
+        .None => policy_arg.clone(),
+    }
+    let upload_key: Option<str> = if f.input.upload && !f.dry_run {
+        Option.Some(resolve_api_key(f.input.api_key)?)
+    } else {
+        f.input.api_key.clone()
+    }
+    let items = load_batch_items(
+        targets,
+        f.csv_file,
+        f.id_column,
+        f.jsonl_file,
+        f.kind,
+        f.input.resolution,
+        f.input.upload,
+        upload_key,
+        f.input.prep,
+    )?
+    if items.is_empty() {
+        fail ApiError { message: "no batch items found (provide file paths/globs, --csv, or --jsonl)" }
+    }
+    if f.dry_run {
+        let ids: Vec<str> = []
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            ids.push(gemini_decision_tool_core.json_quote(items[ii].item_id))
+            ii = ii + 1u64
+        }
+        let body = "{\"policy\":${gemini_decision_tool_core.json_quote(policy_name)},\"model\":${gemini_decision_tool_core.json_quote(model.as_str())},\"count\":${items.len()},\"items\":[${std.text.join(ids, ",")}]}"
+        return ok_out(gemini_decision_tool_core.dump_json_pretty(body))
+    }
+    let key = resolve_api_key(f.input.api_key)?
+    let results = run_batch(items, model, q_json, rules_val, key, f.concurrency)
+
+    let verdicts: Vec<str> = []
+    let flagged_count: u64 = 0u64
+    let disp_json: Vec<str> = []
+    let disp_lines: Vec<str> = []
+    let ri: u64 = 0u64
+    while ri < results.len() {
+        let r = results[ri]
+        verdicts.push(r.verdict.clone())
+        let is_flagged = r.verdict != "pass"
+        if is_flagged { flagged_count = flagged_count + 1u64 }
+        if !f.only_flagged || is_flagged {
+            disp_json.push(batch_item_result_to_json(r))
+            let v_up = if r.verdict == "fail" { "FAIL" }
+                else if r.verdict == "escalate" { "ESCALATE" }
+                else if r.verdict == "pass" { "PASS" }
+                else { "ERROR" }
+            let detail = match r.error {
+                .Some(e) => " (${e})",
+                .None => "",
+            }
+            disp_lines.push("[${v_up}] ${r.id}${detail}")
+        }
+        ri = ri + 1u64
+    }
+
+    let stdout = if f.json_output {
+        let body = "{\"policy\":${gemini_decision_tool_core.json_quote(policy_name)},\"total\":${results.len()},\"flagged\":${flagged_count},\"items\":[${std.text.join(disp_json, ",")}]}"
+        gemini_decision_tool_core.dump_json_pretty(body)
+    } else {
+        disp_lines.push("summary: total=${results.len()} displayed=${disp_lines.len()}")
+        std.text.join(disp_lines, "\n")
+    }
+    CmdOutcome {
+        exit_code: gemini_decision_tool_core.batch_exit_code_from_verdicts(verdicts),
+        stdout: stdout,
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn cmd_policy(args: [str]) -> CmdOutcome needs { std.sys.Env, std.sys.Fs } fails { ApiError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return ok_out(policy_help_text())
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "list" {
+        let as_json = has_json_flag(rest)
+        let policies = list_available_policies()
+        if as_json {
+            let items: Vec<str> = []
+            let i: u64 = 0u64
+            while i < policies.len() {
+                let p = policies[i]
+                items.push("{\"name\":${gemini_decision_tool_core.json_quote(p.name)},\"source\":${gemini_decision_tool_core.json_quote(p.source)},\"description\":${gemini_decision_tool_core.json_quote(p.description)}}")
+                i = i + 1u64
+            }
+            return ok_out(gemini_decision_tool_core.dump_json_pretty("[${std.text.join(items, ",")}]"))
+        }
+        let lines: Vec<str> = ["name                  source    description"]
+        let i: u64 = 0u64
+        while i < policies.len() {
+            let p = policies[i]
+            lines.push("${pad_right(p.name, 22u64)}${pad_right(p.source, 10u64)}${p.description}")
+            i = i + 1u64
+        }
+        return ok_out(std.text.join(lines, "\n"))
+    }
+    if sub == "show" {
+        if rest.is_empty() || rest[0u64] == "--help" || rest[0u64] == "-h" {
+            if !rest.is_empty() { return ok_out(policy_help_text()) }
+            fail ApiError { message: "missing required argument: <name>" }
+        }
+        let pack = load_policy(rest[0u64])?
+        return ok_out(gemini_decision_tool_core.dump_json_pretty(pack.encode()))
+    }
+    fail ApiError { message: "unknown policy subcommand '${sub}' (expected list or show)" }
+}
+
+pub fn cmd_pricing(args: [str]) -> CmdOutcome fails { ApiError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return ok_out(pricing_help_text())
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "rates" {
+        return ok_out(gemini_decision_tool_core.format_pricing_rates())
+    }
+    if sub == "cost" {
+        let tokens: u64 = 1_000u64
+        let requests: u64 = 1u64
+        let model = gemini_decision_tool_core.Model.Decision2
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let raw = rest[i]
+            if raw == "--help" || raw == "-h" { return ok_out(pricing_help_text()) }
+            if raw == "--tokens" || raw == "-t" {
+                if i + 1u64 >= rest.len() { fail ApiError { message: "--tokens requires an integer" } }
+                i = i + 1u64
+                tokens = std.num.parse_u64(rest[i]) catch { _ => fail ApiError { message: "invalid --tokens '${rest[i]}'" } }
+            } else if raw == "--requests" || raw == "-n" {
+                if i + 1u64 >= rest.len() { fail ApiError { message: "--requests requires an integer" } }
+                i = i + 1u64
+                requests = std.num.parse_u64(rest[i]) catch { _ => fail ApiError { message: "invalid --requests '${rest[i]}'" } }
+            } else if raw == "--model" || raw == "-m" {
+                if i + 1u64 >= rest.len() { fail ApiError { message: "--model requires a value" } }
+                i = i + 1u64
+                model = gemini_decision_tool_core.Model.parse(rest[i]) catch { e => fail ApiError { message: e.message } }
+            } else {
+                fail ApiError { message: "unknown pricing cost option: ${raw}" }
+            }
+            i = i + 1u64
+        }
+        if tokens < 1u64 { fail ApiError { message: "--tokens must be >= 1" } }
+        if requests < 1u64 { fail ApiError { message: "--requests must be >= 1" } }
+        return ok_out(gemini_decision_tool_core.format_pricing_cost(model, tokens, requests))
+    }
+    fail ApiError { message: "unknown pricing subcommand '${sub}' (expected cost or rates)" }
+}

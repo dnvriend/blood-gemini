@@ -1,0 +1,267 @@
+/// Pure OCR MIME resolution, natural filename sorting, and glob matching.
+namespace gemini_ocr_tool_core
+
+pub fn ocr_mime_type(path: str) -> str fails { OcrError } {
+    let ext = gemini_core.file_extension(path)
+    if ext == ".png" { return "image/png" }
+    if ext == ".jpg" || ext == ".jpeg" { return "image/jpeg" }
+    if ext == ".webp" { return "image/webp" }
+    if ext == ".heic" { return "image/heic" }
+    if ext == ".heif" { return "image/heif" }
+    if ext == ".pdf" { return "application/pdf" }
+    fail OcrError { message: "Unsupported file type: ${ext}" }
+}
+
+pub fn is_supported_ocr_file(path: str) -> bool {
+    let ext = gemini_core.file_extension(path)
+    ext == ".png"
+        || ext == ".jpg"
+        || ext == ".jpeg"
+        || ext == ".webp"
+        || ext == ".heic"
+        || ext == ".heif"
+        || ext == ".pdf"
+}
+
+pub fn is_raster_resizable(path: str) -> bool {
+    let ext = gemini_core.file_extension(path)
+    ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp"
+}
+
+pub struct NaturalSortKey {
+    pub has_number: bool
+    pub number: u64
+    pub filename: str
+}
+
+/// Extract the first contiguous decimal integer from filename, matching Python's
+/// `natural_sort_key`: numbered files come before non-numbered files, sorted by
+/// first integer value and tie-broken lexicographically by filename.
+pub fn natural_sort_key(path: str) -> NaturalSortKey {
+    let name = gemini_core.file_basename(path)
+    let len = name.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = name.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let num: u64 = 0u64
+            while i < len {
+                let d = name.byte(i)
+                if d < 48u8 || d > 57u8 { break }
+                if num <= 1_844_674_407_370_955_160u64 {
+                    num = num * 10u64 + (d - 48u8).to_u64()
+                }
+                i = i + 1u64
+            }
+            return NaturalSortKey { has_number: true, number: num, filename: name }
+        }
+        i = i + 1u64
+    }
+    NaturalSortKey { has_number: false, number: 0u64, filename: name }
+}
+
+pub fn natural_key_less(a: NaturalSortKey, b: NaturalSortKey) -> bool {
+    if a.has_number != b.has_number {
+        return a.has_number
+    }
+    if a.has_number && a.number != b.number {
+        return a.number < b.number
+    }
+    a.filename < b.filename
+}
+
+pub fn sort_paths_naturally(paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < paths.len() {
+        out.push(paths[i].clone())
+        i = i + 1u64
+    }
+    let n = out.len()
+    let k: u64 = 1u64
+    while k < n {
+        let cur = out[k].clone()
+        let cur_key = natural_sort_key(cur)
+        let j = k
+        while j > 0u64 {
+            let prev_key = natural_sort_key(out[j - 1u64])
+            if natural_key_less(cur_key, prev_key) {
+                out[j] = out[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        out[j] = cur
+        k = k + 1u64
+    }
+    out
+}
+
+pub fn has_glob_meta(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub struct GlobPlan {
+    pub base_dir: str
+    pub rel_pattern: str
+    pub recursive: bool
+}
+
+/// Split a glob pattern into its static base directory, relative match pattern,
+/// and whether it requires recursive directory traversal (`**` or nested subdirs).
+pub fn plan_glob(raw_pattern: str) -> GlobPlan {
+    let is_abs = raw_pattern.starts_with("/")
+    let parts = split_slash_segments(raw_pattern)
+    let base_parts: Vec<str> = []
+    let pat_parts: Vec<str> = []
+    let hit_meta = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        if !hit_meta && !has_glob_meta(seg) {
+            base_parts.push(seg.clone())
+        } else {
+            hit_meta = true
+            pat_parts.push(seg.clone())
+        }
+        i = i + 1u64
+    }
+    let base_dir = if base_parts.is_empty() {
+        if is_abs { "/" } else { "." }
+    } else if is_abs {
+        "/${std.text.join(base_parts, "/")}"
+    } else {
+        std.text.join(base_parts, "/")
+    }
+    let rel_pattern = if pat_parts.is_empty() { "*" } else { std.text.join(pat_parts, "/") }
+    let recursive = rel_pattern.contains("**") || pat_parts.len() > 1u64
+    GlobPlan {
+        base_dir: base_dir,
+        rel_pattern: rel_pattern,
+        recursive: recursive,
+    }
+}
+
+pub fn split_slash_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let len = path.len()
+    while i < len {
+        if path.byte(i) == 47u8 {
+            if i > start {
+                segs.push(path[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < len {
+        segs.push(path[start..len].clone())
+    }
+    segs
+}
+
+priv fn match_char_class(pat: str, start: u64, ch: u8) -> (bool, u64) {
+    let len = pat.len()
+    let i = start + 1u64
+    if i >= len { return (false, len) }
+    let negate = pat.byte(i) == 33u8 || pat.byte(i) == 94u8
+    if negate { i = i + 1u64 }
+    let matched = false
+    let first = true
+    while i < len {
+        let b = pat.byte(i)
+        if b == 93u8 && !first {
+            let ok = if negate { !matched } else { matched }
+            return (ok, i + 1u64)
+        }
+        first = false
+        if i + 2u64 < len && pat.byte(i + 1u64) == 45u8 && pat.byte(i + 2u64) != 93u8 {
+            let hi = pat.byte(i + 2u64)
+            if ch >= b && ch <= hi { matched = true }
+            i = i + 3u64
+        } else {
+            if ch == b { matched = true }
+            i = i + 1u64
+        }
+    }
+    (false, len)
+}
+
+/// Match a single path segment (no `/`) against a glob segment with `*`, `?`, `[...]`.
+pub fn glob_match_segment(pat: str, text: str) -> bool {
+    let plen = pat.len()
+    let tlen = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: i64 = -1
+    let star_ti: u64 = 0u64
+
+    while ti < tlen {
+        if pi < plen && pat.byte(pi) == 42u8 {
+            star_pi = pi.to_i64()
+            star_ti = ti
+            pi = pi + 1u64
+        } else if pi < plen && pat.byte(pi) == 63u8 {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < plen && pat.byte(pi) == 91u8 {
+            let (ok, next_pi) = match_char_class(pat, pi, text.byte(ti))
+            if ok {
+                pi = next_pi
+                ti = ti + 1u64
+            } else if star_pi >= 0 {
+                pi = (star_pi + 1).to_u64()
+                star_ti = star_ti + 1u64
+                ti = star_ti
+            } else {
+                return false
+            }
+        } else if pi < plen && pat.byte(pi) == text.byte(ti) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if star_pi >= 0 {
+            pi = (star_pi + 1).to_u64()
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pat.byte(pi) == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == plen
+}
+
+priv fn match_segments_rec(p_segs: [str], pi: u64, t_segs: [str], ti: u64) -> bool {
+    if pi == p_segs.len() && ti == t_segs.len() { return true }
+    if pi == p_segs.len() { return false }
+    if p_segs[pi] == "**" {
+        if match_segments_rec(p_segs, pi + 1u64, t_segs, ti) { return true }
+        if ti < t_segs.len() {
+            return match_segments_rec(p_segs, pi, t_segs, ti + 1u64)
+        }
+        return false
+    }
+    if ti == t_segs.len() { return false }
+    if glob_match_segment(p_segs[pi], t_segs[ti]) {
+        return match_segments_rec(p_segs, pi + 1u64, t_segs, ti + 1u64)
+    }
+    false
+}
+
+/// Match a relative path against a glob pattern supporting `*`, `?`, `[...]`, and `**`.
+pub fn glob_match(pattern: str, rel_path: str) -> bool {
+    let p_segs = split_slash_segments(pattern)
+    let t_segs = split_slash_segments(rel_path)
+    match_segments_rec(p_segs, 0u64, t_segs, 0u64)
+}

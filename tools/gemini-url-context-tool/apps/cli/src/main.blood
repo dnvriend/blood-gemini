@@ -1,0 +1,54 @@
+/// CLI entrypoint for gemini-url-context-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_url_context_tool_cli
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    if args.is_empty() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    let cmd = args[0u64]
+    let rest = args[1u64..args.len()]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return CmdOutcome { stdout: gemini_url_context_tool_core.version_line() }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { stdout: guide_text() }
+    }
+    if cmd == "query" {
+        return cmd_query(rest)?
+    }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError { message: "Unknown command '${cmd}' (run 'gemini-url-context-tool --help' or 'gemini-url-context-tool guide')" }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            0u8
+        } catch {
+            CliError { message } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("Error: ${message}")
+                }
+                1u8
+            }
+        }
+    }
+}

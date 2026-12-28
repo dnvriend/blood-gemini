@@ -1,0 +1,600 @@
+/// CLI command parsing, execution, and shared handlers for gemini-omni-tool.
+namespace gemini_omni_tool_cli
+
+pub struct CliError {
+    pub message: str
+    pub code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value", code: 2u8 }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn parse_nonneg_f64(raw: str, flag: str) -> f64 fails { CliError } {
+    let v = std.num.parse_f64(raw) catch {
+        _ => fail CliError { message: "Invalid number '${raw}' for ${flag}", code: 2u8 }
+    }
+    if v < 0.0 {
+        fail CliError { message: "${flag} must be >= 0 (got ${raw})", code: 2u8 }
+    }
+    v
+}
+
+priv fn parse_nonneg_u64(raw: str, flag: str) -> u64 fails { CliError } {
+    std.num.parse_u64(raw) catch {
+        _ => fail CliError { message: "Invalid non-negative integer '${raw}' for ${flag}", code: 2u8 }
+    }
+}
+
+priv fn resolve_key(api_key: Option<str>) -> str needs { std.sys.Env } fails { CliError } {
+    gemini_client.resolve_api_key(api_key, false) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+}
+
+pub struct VideoGenerateParams {
+    pub prompt: str
+    pub images: Vec<str> = []
+    pub videos: Vec<str> = []
+    pub task: Option<gemini_omni_tool_core.VideoTask> = .None
+    pub aspect: Option<gemini_omni_tool_core.AspectRatio> = .None
+    pub resolution: Option<gemini_omni_tool_core.Resolution> = .None
+    pub out: str = "output.mp4"
+    pub model: str = gemini_omni_tool_core.DEFAULT_MODEL
+    pub api_key: Option<str> = .None
+    pub json_output: bool = false
+    pub dry_run: bool = false
+    pub poll_ms: i64 = DEFAULT_POLL_MS
+}
+
+pub struct VideoFollowupParams {
+    pub prompt: str
+    pub previous: Option<str> = .None
+    pub video: Option<str> = .None
+    pub out: str = "edited.mp4"
+    pub model: str = gemini_omni_tool_core.DEFAULT_MODEL
+    pub api_key: Option<str> = .None
+    pub json_output: bool = false
+    pub dry_run: bool = false
+    pub poll_ms: i64 = DEFAULT_POLL_MS
+}
+
+priv fn execute_interaction(
+    payload_json: str,
+    out_path: str,
+    api_key: str,
+    json_output: bool,
+    poll_ms: i64,
+) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Fs } fails { CliError } {
+    let cfg = omni_config()
+    let resp = gemini_client.create_interaction(cfg, api_key, payload_json) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    let saved = save_video_response(cfg, api_key, resp, out_path, poll_ms) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    let lines: Vec<str> = [
+        gemini_omni_tool_core.interaction_summary(resp),
+        "video saved to ${saved}",
+    ]
+    if json_output {
+        lines.push(gemini_core.dump_json_pretty(std.text.show(resp)))
+    }
+    CmdOutcome { stdout: std.text.join(lines, "\n") }
+}
+
+pub fn run_video_generate(p: VideoGenerateParams) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if p.images.len() > gemini_omni_tool_core.MAX_INPUT_IMAGES {
+        fail CliError {
+            message: "at most ${gemini_omni_tool_core.MAX_INPUT_IMAGES} images per prompt",
+            code: 1u8,
+        }
+    }
+    if p.videos.len() > gemini_omni_tool_core.MAX_VIDEOS_PER_PROMPT {
+        fail CliError {
+            message: "at most ${gemini_omni_tool_core.MAX_VIDEOS_PER_PROMPT} videos per prompt",
+            code: 1u8,
+        }
+    }
+    let key = if p.dry_run { "" } else { resolve_key(p.api_key)? }
+    let cfg = omni_config()
+    let parts: Vec<gemini_omni_tool_core.InputPart> = []
+    let i: u64 = 0u64
+    while i < p.images.len() {
+        let part = encode_media_part(cfg, key, expand_home(p.images[i]), p.dry_run, p.poll_ms) catch {
+            e => fail CliError { message: e.message, code: 1u8 }
+        }
+        parts.push(part)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < p.videos.len() {
+        let part = encode_media_part(cfg, key, expand_home(p.videos[j]), p.dry_run, p.poll_ms) catch {
+            e => fail CliError { message: e.message, code: 1u8 }
+        }
+        parts.push(part)
+        j = j + 1u64
+    }
+    parts.push(.Text { text: p.prompt.clone() })
+    let delivery = gemini_omni_tool_core.delivery_for_resolution(p.resolution)
+    let payload = gemini_omni_tool_core.build_interaction_payload(gemini_omni_tool_core.InteractionRequest {
+        model: p.model.clone(),
+        parts: parts,
+        aspect_ratio: p.aspect,
+        resolution: p.resolution,
+        delivery: delivery,
+        task: p.task,
+    })
+    if p.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    execute_interaction(payload, expand_home(p.out), key, p.json_output, p.poll_ms)?
+}
+
+pub fn run_video_followup(
+    p: VideoFollowupParams,
+    default_task: gemini_omni_tool_core.VideoTask,
+) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if p.previous.is_none() == p.video.is_none() {
+        fail CliError {
+            message: "pass exactly one of --previous ID or --video FILE",
+            code: 1u8,
+        }
+    }
+    let key = if p.dry_run { "" } else { resolve_key(p.api_key)? }
+    let cfg = omni_config()
+    let parts: Vec<gemini_omni_tool_core.InputPart> = []
+    if p.video is .Some(vpath) {
+        let part = encode_media_part(cfg, key, expand_home(vpath), p.dry_run, p.poll_ms) catch {
+            e => fail CliError { message: e.message, code: 1u8 }
+        }
+        parts.push(part)
+    }
+    parts.push(.Text { text: p.prompt.clone() })
+    let task: Option<gemini_omni_tool_core.VideoTask> = if p.previous.is_none() { .Some(default_task) } else { .None }
+    let payload = gemini_omni_tool_core.build_interaction_payload(gemini_omni_tool_core.InteractionRequest {
+        model: p.model.clone(),
+        parts: parts,
+        previous_interaction_id: p.previous.clone(),
+        task: task,
+    })
+    if p.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    execute_interaction(payload, expand_home(p.out), key, p.json_output, p.poll_ms)?
+}
+
+priv struct ParsedVideoFlags {
+    positionals: Vec<str> = []
+    images: Vec<str> = []
+    videos: Vec<str> = []
+    previous: Option<str> = .None
+    task: Option<gemini_omni_tool_core.VideoTask> = .None
+    aspect: Option<gemini_omni_tool_core.AspectRatio> = .None
+    resolution: Option<gemini_omni_tool_core.Resolution> = .None
+    out: Option<str> = .None
+    model: str = gemini_omni_tool_core.DEFAULT_MODEL
+    api_key: Option<str> = .None
+    json_output: bool = false
+    dry_run: bool = false
+    show_help: bool = false
+}
+
+priv fn apply_video_opt_val(
+    mut f: ParsedVideoFlags,
+    flag: str,
+    val: str,
+    allow_short_v_video: bool,
+) -> bool fails { CliError } {
+    match flag {
+        "--image" | "-i" => f.images.push(val.clone()),
+        "--video" => f.videos.push(val.clone()),
+        "-v" if allow_short_v_video => f.videos.push(val.clone()),
+        "--previous" => f.previous = .Some(val.clone()),
+        "--task" => f.task = .Some(gemini_omni_tool_core.VideoTask.parse(val) catch { e => fail CliError { message: e.message, code: 2u8 } }),
+        "--aspect" => f.aspect = .Some(gemini_omni_tool_core.AspectRatio.parse(val) catch { e => fail CliError { message: e.message, code: 2u8 } }),
+        "--resolution" | "-r" => f.resolution = .Some(gemini_omni_tool_core.Resolution.parse(val) catch { e => fail CliError { message: e.message, code: 2u8 } }),
+        "--out" | "-o" => f.out = .Some(val.clone()),
+        "--model" | "-m" => f.model = val.clone(),
+        "--api-key" => f.api_key = .Some(val.clone()),
+        _ => return false,
+    }
+    true
+}
+
+priv fn is_video_value_flag(flag: str, allow_short_v_video: bool) -> bool {
+    match flag {
+        "--image" | "-i" | "--video" | "--previous" | "--task" | "--aspect" | "--resolution" | "-r" | "--out" | "-o" | "--model" | "-m" | "--api-key" => true,
+        "-v" => allow_short_v_video,
+        _ => false,
+    }
+}
+
+priv fn apply_video_flag(
+    mut f: ParsedVideoFlags,
+    args: [str],
+    mut i: u64,
+    allow_short_v_video: bool,
+) fails { CliError } {
+    let raw = args[i]
+    if raw == "--help" || raw == "-h" { f.show_help = true; return }
+    if raw == "--json" { f.json_output = true; return }
+    if raw == "--dry-run" { f.dry_run = true; return }
+    let (flag, iv) = split_eq(raw)
+    if is_video_value_flag(flag, allow_short_v_video) {
+        let val = take_val(args, mut i, flag, iv)?
+        let _ = apply_video_opt_val(mut f, flag, val, allow_short_v_video)?
+        return
+    }
+    if raw.starts_with("-") && raw != "-" {
+        fail CliError { message: "Unknown option: ${raw}", code: 2u8 }
+    }
+    f.positionals.push(raw.clone())
+}
+
+priv fn parse_video_flags(args: [str], allow_short_v_video: bool) -> ParsedVideoFlags fails { CliError } {
+    let f = ParsedVideoFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        apply_video_flag(mut f, args, mut i, allow_short_v_video)?
+        i = i + 1u64
+    }
+    f
+}
+
+pub fn cmd_video(args: [str], poll_ms: i64) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: video_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "generate" {
+        let f = parse_video_flags(rest, false)?
+        if f.show_help { return CmdOutcome { stdout: video_generate_help_text() } }
+        if f.positionals.is_empty() {
+            fail CliError { message: "Missing required PROMPT argument for 'video generate'", code: 2u8 }
+        }
+        return run_video_generate(VideoGenerateParams {
+            prompt: f.positionals[0u64].clone(),
+            images: f.images,
+            videos: f.videos,
+            task: f.task,
+            aspect: f.aspect,
+            resolution: f.resolution,
+            out: f.out ?? "output.mp4",
+            model: f.model,
+            api_key: f.api_key,
+            json_output: f.json_output,
+            dry_run: f.dry_run,
+            poll_ms: poll_ms,
+        })?
+    }
+    if sub == "edit" || sub == "extend" {
+        let f = parse_video_flags(rest, true)?
+        if f.show_help {
+            let h = if sub == "edit" { video_edit_help_text() } else { video_extend_help_text() }
+            return CmdOutcome { stdout: h }
+        }
+        if f.positionals.is_empty() {
+            fail CliError { message: "Missing required PROMPT argument for 'video ${sub}'", code: 2u8 }
+        }
+        let vid: Option<str> = if f.videos.is_empty() { .None } else { .Some(f.videos[0u64].clone()) }
+        let def_out = if sub == "edit" { "edited.mp4" } else { "extended.mp4" }
+        let def_task = if sub == "edit" { gemini_omni_tool_core.VideoTask.Edit } else { gemini_omni_tool_core.VideoTask.Extend }
+        return run_video_followup(VideoFollowupParams {
+            prompt: f.positionals[0u64].clone(),
+            previous: f.previous,
+            video: vid,
+            out: f.out ?? def_out,
+            model: f.model,
+            api_key: f.api_key,
+            json_output: f.json_output,
+            dry_run: f.dry_run,
+            poll_ms: poll_ms,
+        }, def_task)?
+    }
+    fail CliError { message: "Unknown video subcommand '${sub}' (expected generate, edit, or extend)", code: 2u8 }
+}
+
+priv fn run_interactions_get(
+    interaction_id: str,
+    out_path: Option<str>,
+    api_key: Option<str>,
+    json_output: bool,
+    dry_run: bool,
+    poll_ms: i64,
+) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if dry_run {
+        let url = "${gemini_core.BASE_URL_V1BETA}/interactions/${interaction_id}"
+        let body = "{\"method\":\"GET\",\"url\":${gemini_core.json_quote(url)}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    let key = resolve_key(api_key)?
+    let cfg = omni_config()
+    let resp = gemini_client.get_interaction(cfg, key, interaction_id) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    let lines: Vec<str> = []
+    if out_path is .Some(dest) {
+        let saved = save_video_response(cfg, key, resp, expand_home(dest), poll_ms) catch {
+            e => fail CliError { message: e.message, code: 1u8 }
+        }
+        lines.push("video saved to ${saved}")
+    }
+    if json_output {
+        lines.push(gemini_core.dump_json_pretty(std.text.show(resp)))
+    } else {
+        lines.push(gemini_omni_tool_core.interaction_summary(resp))
+    }
+    CmdOutcome { stdout: std.text.join(lines, "\n") }
+}
+
+priv struct CommonApiFlags {
+    positionals: Vec<str> = []
+    out: Option<str> = .None
+    api_key: Option<str> = .None
+    wait: bool = true
+    json_output: bool = false
+    dry_run: bool = false
+    show_help: bool = false
+}
+
+priv fn parse_common_api_flags(args: [str], allow_out: bool, allow_wait: bool) -> CommonApiFlags fails { CliError } {
+    let f = CommonApiFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { f.show_help = true; i = i + 1u64; continue }
+        if raw == "--json" { f.json_output = true; i = i + 1u64; continue }
+        if raw == "--dry-run" { f.dry_run = true; i = i + 1u64; continue }
+        if allow_wait && raw == "--wait" { f.wait = true; i = i + 1u64; continue }
+        if allow_wait && raw == "--no-wait" { f.wait = false; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if allow_out && (flag == "--out" || flag == "-o") {
+            f.out = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--api-key" {
+            f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        } else if raw.starts_with("-") {
+            fail CliError { message: "Unknown option: ${raw}", code: 2u8 }
+        } else {
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub fn cmd_interactions(args: [str], poll_ms: i64) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: interactions_help_text() }
+    }
+    if args[0u64] != "get" {
+        fail CliError { message: "Unknown interactions subcommand '${args[0u64]}' (expected get)", code: 2u8 }
+    }
+    let f = parse_common_api_flags(args[1u64..args.len()], true, false)?
+    if f.show_help { return CmdOutcome { stdout: interactions_get_help_text() } }
+    if f.positionals.is_empty() {
+        fail CliError { message: "Missing required INTERACTION_ID argument for 'interactions get'", code: 2u8 }
+    }
+    run_interactions_get(f.positionals[0u64].clone(), f.out, f.api_key, f.json_output, f.dry_run, poll_ms)?
+}
+
+priv fn run_files_upload(
+    path: str,
+    wait: bool,
+    api_key: Option<str>,
+    json_output: bool,
+    dry_run: bool,
+    poll_ms: i64,
+) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let full_path = expand_home(path)
+    let mime = gemini_omni_tool_core.omni_mime_type_for(full_path) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    if dry_run {
+        let url = "${gemini_core.UPLOAD_BASE_URL_V1BETA}/files"
+        let body = "{\"display_name\":${gemini_core.json_quote(gemini_core.file_basename(full_path))},\"method\":\"POST\",\"mime_type\":${gemini_core.json_quote(mime)},\"path\":${gemini_core.json_quote(full_path)},\"url\":${gemini_core.json_quote(url)},\"wait\":${wait}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    let key = resolve_key(api_key)?
+    let cfg = omni_config()
+    let uploaded = gemini_client.upload_file(cfg, key, full_path, mime) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    let final_state = uploaded.state.clone()
+    if wait {
+        let fid = gemini_omni_tool_core.file_id_from_uri(uploaded.uri)
+        let desc = wait_for_file_active(cfg, key, fid, poll_ms, DEFAULT_MAX_POLLS) catch {
+            e => fail CliError { message: e.message, code: 1u8 }
+        }
+        final_state = gemini_omni_tool_core.file_state_from_value(desc)
+    }
+    if json_output {
+        let body = "{\"name\":${gemini_core.json_quote(uploaded.name)},\"state\":${gemini_core.json_quote(final_state)},\"uri\":${gemini_core.json_quote(uploaded.uri)}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    if wait {
+        return CmdOutcome { stdout: "state=${final_state}\n${uploaded.uri}" }
+    }
+    CmdOutcome { stdout: uploaded.uri }
+}
+
+priv fn run_files_get(
+    file_id: str,
+    api_key: Option<str>,
+    json_output: bool,
+    dry_run: bool,
+) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let bare = gemini_omni_tool_core.file_id_from_uri(file_id)
+    if dry_run {
+        let url = "${gemini_core.BASE_URL_V1BETA}/files/${bare}"
+        let body = "{\"method\":\"GET\",\"url\":${gemini_core.json_quote(url)}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    let key = resolve_key(api_key)?
+    let cfg = omni_config()
+    let desc = get_file_descriptor(cfg, key, bare) catch {
+        e => fail CliError { message: e.message, code: 1u8 }
+    }
+    if json_output {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(std.text.show(desc)) }
+    }
+    CmdOutcome { stdout: "state=${gemini_omni_tool_core.file_state_from_value(desc)}" }
+}
+
+pub fn cmd_files(args: [str], poll_ms: i64) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: files_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "upload" {
+        let f = parse_common_api_flags(rest, false, true)?
+        if f.show_help { return CmdOutcome { stdout: files_upload_help_text() } }
+        if f.positionals.is_empty() {
+            fail CliError { message: "Missing required PATH argument for 'files upload'", code: 2u8 }
+        }
+        return run_files_upload(f.positionals[0u64].clone(), f.wait, f.api_key, f.json_output, f.dry_run, poll_ms)?
+    }
+    if sub == "get" {
+        let f = parse_common_api_flags(rest, false, false)?
+        if f.show_help { return CmdOutcome { stdout: files_get_help_text() } }
+        if f.positionals.is_empty() {
+            fail CliError { message: "Missing required FILE_ID argument for 'files get'", code: 2u8 }
+        }
+        return run_files_get(f.positionals[0u64].clone(), f.api_key, f.json_output, f.dry_run)?
+    }
+    fail CliError { message: "Unknown files subcommand '${sub}' (expected upload or get)", code: 2u8 }
+}
+
+@derive(Copy)
+priv struct PricingCostFlags {
+    seconds: f64 = 8.0
+    resolution: gemini_omni_tool_core.Resolution = .R720p
+    images: u64 = 0u64
+    audio_seconds: f64 = 0.0
+    video_seconds: f64 = 0.0
+    json_output: bool = false
+    show_help: bool = false
+}
+
+priv fn apply_pricing_cost_flag(mut f: PricingCostFlags, rest: [str], mut i: u64) fails { CliError } {
+    let raw = rest[i]
+    if raw == "--help" || raw == "-h" { f.show_help = true; return }
+    if raw == "--json" { f.json_output = true; return }
+    let (flag, iv) = split_eq(raw)
+    if flag == "--seconds" || flag == "-s" {
+        f.seconds = parse_nonneg_f64(take_val(rest, mut i, flag, iv)?, flag)?
+    } else if flag == "--resolution" || flag == "-r" {
+        let v = take_val(rest, mut i, flag, iv)?
+        f.resolution = gemini_omni_tool_core.Resolution.parse(v) catch { e => fail CliError { message: e.message, code: 2u8 } }
+    } else if flag == "--images" {
+        f.images = parse_nonneg_u64(take_val(rest, mut i, flag, iv)?, flag)?
+    } else if flag == "--audio-seconds" {
+        f.audio_seconds = parse_nonneg_f64(take_val(rest, mut i, flag, iv)?, flag)?
+    } else if flag == "--video-seconds" {
+        f.video_seconds = parse_nonneg_f64(take_val(rest, mut i, flag, iv)?, flag)?
+    } else {
+        fail CliError { message: "Unknown option: ${raw}", code: 2u8 }
+    }
+}
+
+priv fn cmd_pricing_rates(rest: [str]) -> CmdOutcome fails { CliError } {
+    let json_out = false
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let raw = rest[i]
+        if raw == "--help" || raw == "-h" { return CmdOutcome { stdout: pricing_rates_help_text() } }
+        if raw == "--json" { json_out = true; i = i + 1u64; continue }
+        fail CliError { message: "Unknown option: ${raw}", code: 2u8 }
+    }
+    let out = if json_out { gemini_omni_tool_core.format_rates_json() } else { gemini_omni_tool_core.format_rates_text() }
+    CmdOutcome { stdout: out }
+}
+
+priv fn cmd_pricing_cost(rest: [str]) -> CmdOutcome fails { CliError } {
+    let f = PricingCostFlags {}
+    let i: u64 = 0u64
+    while i < rest.len() {
+        apply_pricing_cost_flag(mut f, rest, mut i)?
+        i = i + 1u64
+    }
+    if f.show_help { return CmdOutcome { stdout: pricing_cost_help_text() } }
+    let est = gemini_omni_tool_core.compute_cost_estimate(f.seconds, f.resolution, f.images, f.audio_seconds, f.video_seconds)
+    let out = if f.json_output { gemini_omni_tool_core.format_cost_json(est) } else { gemini_omni_tool_core.format_cost_text(est) }
+    CmdOutcome { stdout: out }
+}
+
+pub fn cmd_pricing(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: pricing_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "rates" { return cmd_pricing_rates(rest)? }
+    if sub == "cost" { return cmd_pricing_cost(rest)? }
+    fail CliError { message: "Unknown pricing subcommand '${sub}' (expected cost or rates)", code: 2u8 }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    if args[0u64] != "generate" {
+        fail CliError { message: "Unknown completion subcommand '${args[0u64]}' (expected generate)", code: 2u8 }
+    }
+    let rest = args[1u64..args.len()]
+    if rest.is_empty() || rest[0u64] == "--help" || rest[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    let script = gemini_omni_tool_core.completion_script(rest[0u64]) catch {
+        e => fail CliError { message: e.message, code: 2u8 }
+    }
+    CmdOutcome { stdout: script }
+}

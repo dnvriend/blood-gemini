@@ -1,0 +1,275 @@
+/// Batch command group: submit, status, results, list, cancel, delete.
+namespace gemini_nano_banana_tool_cli
+
+pub struct BatchFlags {
+    pub positionals: Vec<str> = []
+    pub prompts_file: str = ""
+    pub output_dir: str = ""
+    pub model: str = gemini_nano_banana_tool_core.BATCH_DEFAULT_MODEL
+    pub aspect_ratio: str = gemini_nano_banana_tool_core.DEFAULT_ASPECT_RATIO
+    pub resolution: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub dry_run: bool = false
+    pub api_key: Option<str> = .None
+    pub use_vertex: bool = false
+    pub project: Option<str> = .None
+    pub location: Option<str> = .None
+    pub verbose: u64 = 0u64
+    pub show_help: bool = false
+}
+
+priv fn apply_batch_bool_flag(raw: str, mut f: BatchFlags) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    if raw == "--use-vertex" { f.use_vertex = true; return true }
+    if raw == "--json" { return true }
+    if raw == "--verbose" { f.verbose = f.verbose + 1u64; return true }
+    let vc = count_verbose_short(raw)
+    if vc > 0u64 { f.verbose = f.verbose + vc; return true }
+    false
+}
+
+priv fn apply_batch_val_flag(flag: str, args: [str], mut i: u64, iv: Option<str>, mut f: BatchFlags) -> bool fails { CliError } {
+    if flag == "-f" || flag == "--file" { f.prompts_file = take_val(args, mut i, flag, iv)?; return true }
+    if flag == "-o" || flag == "--output-dir" { f.output_dir = take_val(args, mut i, flag, iv)?; return true }
+    if flag == "-m" || flag == "--model" { f.model = take_val(args, mut i, flag, iv)?; return true }
+    if flag == "-a" || flag == "--aspect-ratio" { f.aspect_ratio = take_val(args, mut i, flag, iv)?; return true }
+    if flag == "-r" || flag == "--resolution" { f.resolution = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "-n" || flag == "--name" { f.display_name = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "--api-key" { f.api_key = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "--project" { f.project = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    if flag == "--location" { f.location = Option.Some(take_val(args, mut i, flag, iv)?); return true }
+    false
+}
+
+priv fn parse_batch_flags(args: [str]) -> BatchFlags fails { CliError } {
+    let f = BatchFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if apply_batch_bool_flag(raw, mut f) { i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if apply_batch_val_flag(flag, args, mut i, iv, mut f)? { i = i + 1u64; continue }
+        if raw.starts_with("-") && raw != "-" {
+            fail usage_err("Unknown option for batch: ${raw}")
+        }
+        f.positionals.push(raw.clone())
+        i = i + 1u64
+    }
+    f
+}
+
+priv fn default_batch_display_name() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.now() / 1_000_000_000u64
+    "gnb-batch-${ts}"
+}
+
+pub fn execute_batch_submit(spec: BatchFlags) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if spec.prompts_file.is_empty() {
+        fail usage_err("Missing required option: -f / --file <prompts.txt>")
+    }
+    let text = read_text_file(spec.prompts_file, "Prompts file")?
+    let prompts = gemini_nano_banana_tool_core.parse_prompts_text(text, spec.prompts_file) catch {
+        e => fail cli_err(e.message)
+    }
+    let model = gemini_nano_banana_tool_core.validate_batch_model(spec.model) catch {
+        e => fail cli_err(e.message)
+    }
+    gemini_nano_banana_tool_core.validate_aspect_ratio(spec.aspect_ratio, Option.Some(model.clone())) catch {
+        e => fail cli_err(e.message)
+    }
+    gemini_nano_banana_tool_core.validate_resolution(spec.resolution, model) catch {
+        e => fail cli_err(e.message)
+    }
+
+    let jsonl = std.bytes.Bytes.new()
+    let first_keys: Vec<str> = []
+    let i: u64 = 0u64
+    while i < prompts.len() {
+        let p = prompts[i]
+        let ref_parts = load_reference_images(p.image_paths, model)?
+        let idx = i + 1u64
+        if i < 5u64 {
+            first_keys.push(gemini_nano_banana_tool_core.format_batch_key(idx))
+        }
+        let line = gemini_nano_banana_tool_core.build_batch_jsonl_line(idx, p.prompt, ref_parts, spec.aspect_ratio, spec.resolution)
+        jsonl.push_str(line)
+        jsonl.push_str("\n")
+        i = i + 1u64
+    }
+    let res_label = match spec.resolution { .Some(r) => r.clone(), .None => "1K" }
+    let cost = gemini_nano_banana_tool_core.estimate_batch_cost(model, prompts.len(), res_label)
+    let name = match spec.display_name { .Some(n) => n.clone(), .None => default_batch_display_name() }
+
+    if spec.dry_run {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"dry_run\":true,\"display_name\":")
+        gemini_core.push_json_str(mut b, name)
+        b.push_str(",\"model\":")
+        gemini_core.push_json_str(mut b, model)
+        b.push_str(",\"aspect_ratio\":")
+        gemini_core.push_json_str(mut b, spec.aspect_ratio)
+        b.push_str(",\"resolution\":")
+        gemini_core.push_json_str(mut b, res_label)
+        b.push_str(",\"request_count\":${prompts.len()},\"first_keys\":[")
+        let k: u64 = 0u64
+        while k < first_keys.len() {
+            if k > 0u64 { b.push_str(",") }
+            gemini_core.push_json_str(mut b, first_keys[k])
+            k = k + 1u64
+        }
+        b.push_str("],\"estimated_cost_usd\":${cost}}")
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(b.to_str() ?? "{}") }
+    }
+
+    let raw_jsonl = std.bytes.Bytes.into_vec(move jsonl)
+    if raw_jsonl.len() > gemini_nano_banana_tool_core.MAX_BATCH_FILE_BYTES {
+        fail cli_err("Batch JSONL exceeds the 2GB Batch API limit. Split the prompts file into smaller batches.")
+    }
+    let key = resolve_api_auth(spec.api_key, spec.use_vertex, spec.project, spec.location)?
+    let cfg = gemini_client.GeminiConfig.default()
+    let uploaded = gemini_client.upload_bytes(cfg, key, name, "application/jsonl", move raw_jsonl) catch {
+        e => fail cli_err("Failed to upload batch file: ${e.message}")
+    }
+    let job = batch_create_job(cfg, key, BatchCreateSpec { model: model, file_name: uploaded.name, display_name: name.clone() }) catch {
+        e => fail cli_err("Failed to create batch job: ${e.message}")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"job_name\":")
+    gemini_core.push_json_str(mut out, job.job_name)
+    out.push_str(",\"display_name\":")
+    gemini_core.push_json_str(mut out, name)
+    out.push_str(",\"state\":")
+    gemini_core.push_json_str(mut out, job.state)
+    out.push_str(",\"request_count\":${prompts.len()},\"estimated_cost_usd\":${cost}}")
+    CmdOutcome { stdout: gemini_core.dump_json_pretty(out.to_str() ?? "{}") }
+}
+
+priv fn cmd_batch_results(f: BatchFlags) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if f.positionals.is_empty() {
+        fail usage_err("Missing required argument: JOB_NAME (e.g. batches/123456)")
+    }
+    if f.output_dir.is_empty() {
+        fail usage_err("Missing required option: -o / --output-dir <DIR>")
+    }
+    let job_name = f.positionals[0u64]
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let cfg = gemini_client.GeminiConfig.default()
+    let job = batch_get_job(cfg, key, job_name) catch {
+        e => fail cli_err("Failed to get batch job ${job_name}: ${e.message}")
+    }
+    if job.state != "JOB_STATE_SUCCEEDED" {
+        fail cli_err("Job ${job_name} is ${job.state}; results need JOB_STATE_SUCCEEDED.")
+    }
+    let out_file = match job.output_file {
+        .Some(of) => of.clone(),
+        .None => fail cli_err("Batch job ${job_name} has no result file (state: ${job.state})."),
+    }
+    let dl_bytes = download_file_bytes(cfg, key, out_file) catch {
+        e => fail cli_err("Failed to download batch results: ${e.message}")
+    }
+    let dl_text = std.text.from_utf8_slice(dl_bytes) ?? ""
+    let items = gemini_nano_banana_tool_core.parse_batch_results_jsonl(dl_text)
+
+    let out_dir = expand_home(f.output_dir)
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail cli_err("Failed to create output directory: ${out_dir}")
+    }
+
+    let b = std.bytes.Bytes.new()
+    let saved: u64 = 0u64
+    let failed: u64 = 0u64
+    let stderr_log = ""
+    let files_buf = std.bytes.Bytes.new()
+    files_buf.push_str("{")
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        match item.image_bytes {
+            .Some(bytes) => {
+                let dest = std.path.join(out_dir, "${item.key}.png")
+                let _ = save_image_file(bytes, dest, 92u32)?
+                if saved > 0u64 { files_buf.push_str(",") }
+                gemini_core.push_json_str(mut files_buf, item.key)
+                files_buf.push_str(":")
+                gemini_core.push_json_str(mut files_buf, dest)
+                saved = saved + 1u64
+            }
+            .None => {
+                failed = failed + 1u64
+                let err_s = match item.error { .Some(e) => e.clone(), .None => "unknown error" }
+                stderr_log.push("[ERROR] Request ${item.key} failed: ${err_s}\n")
+            }
+        }
+        i = i + 1u64
+    }
+    files_buf.push_str("}")
+    b.push_str("{\"job_name\":")
+    gemini_core.push_json_str(mut b, job_name)
+    b.push_str(",\"saved\":${saved},\"failed\":${failed},\"files\":")
+    b.push_str(files_buf.to_str() ?? "{}")
+    b.push_str("}")
+    let summary = gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+    if failed > 0u64 {
+        fail CliError { message: "${stderr_log}${summary}", exit_code: 1u8 }
+    }
+    CmdOutcome { stdout: summary, stderr: stderr_log.trim() }
+}
+
+priv fn cmd_batch_job_op(sub: str, f: BatchFlags) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    if f.positionals.is_empty() {
+        fail usage_err("Missing required argument: JOB_NAME (e.g. batches/123456)")
+    }
+    let job_name = f.positionals[0u64]
+    let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+    let cfg = gemini_client.GeminiConfig.default()
+    if sub == "status" {
+        let job = batch_get_job(cfg, key, job_name) catch {
+            e => fail cli_err("Failed to get batch job ${job_name}: ${e.message}")
+        }
+        return CmdOutcome { stdout: gemini_nano_banana_tool_core.format_batch_status_json(job) }
+    }
+    if sub == "cancel" {
+        let job = batch_cancel_job(cfg, key, job_name) catch {
+            e => fail cli_err("Failed to cancel batch job ${job_name}: ${e.message}")
+        }
+        return CmdOutcome { stdout: gemini_nano_banana_tool_core.format_batch_status_json(job) }
+    }
+    batch_delete_job(cfg, key, job_name) catch {
+        e => fail cli_err("Failed to delete batch job ${job_name}: ${e.message}")
+    }
+    CmdOutcome { stdout: "{\"job_name\": ${gemini_core.json_quote(job_name)}, \"deleted\": true}" }
+}
+
+pub fn cmd_batch(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: batch_help_text().trim_end() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    let f = parse_batch_flags(rest)?
+    if f.show_help {
+        return CmdOutcome { stdout: batch_help_text().trim_end() }
+    }
+    if sub == "submit" {
+        return execute_batch_submit(f)?
+    }
+    if sub == "results" { return cmd_batch_results(f)? }
+    if sub == "list" {
+        let key = resolve_api_auth(f.api_key, f.use_vertex, f.project, f.location)?
+        let jobs = batch_list_jobs(gemini_client.GeminiConfig.default(), key) catch {
+            e => fail cli_err("Failed to list batch jobs: ${e.message}")
+        }
+        let lines: Vec<str> = []
+        let i: u64 = 0u64
+        while i < jobs.len() {
+            lines.push(gemini_nano_banana_tool_core.format_batch_list_line_json(jobs[i]))
+            i = i + 1u64
+        }
+        return CmdOutcome { stdout: gemini_nano_banana_tool_core.join_strs(lines, "\n") }
+    }
+    if sub == "status" || sub == "cancel" || sub == "delete" {
+        return cmd_batch_job_op(sub, f)?
+    }
+    fail usage_err("Unknown batch subcommand '${sub}' (expected submit, status, results, list, cancel, delete)")
+}

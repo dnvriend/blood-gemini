@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-url-context-tool": {
+      "command": "gemini-url-context-tool",
+      "args": ["mcp"]
+    }
+  }
+}

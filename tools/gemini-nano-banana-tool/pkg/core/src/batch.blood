@@ -1,0 +1,284 @@
+/// Pure Batch API prompt-file parsing, JSONL builders, and response parsers.
+namespace gemini_nano_banana_tool_core
+
+pub struct ParsedPrompt {
+    pub prompt: str
+    pub image_paths: Vec<str> = []
+}
+
+pub struct BatchResultItem {
+    pub key: str
+    pub image_bytes: Option<Vec<u8>> = .None
+    pub mime_type: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub struct BatchJobInfo {
+    pub job_name: str
+    pub display_name: Option<str> = .None
+    pub state: str = "JOB_STATE_UNKNOWN"
+    pub request_count: u64 = 0u64
+    pub failed_request_count: u64 = 0u64
+    pub create_time: str = ""
+    pub update_time: str = ""
+    pub output_file: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn format_batch_key(index_1based: u64) -> str {
+    let s = std.text.show(index_1based)
+    if s.len() == 1u64 { return "00${s}" }
+    if s.len() == 2u64 { return "0${s}" }
+    s
+}
+
+priv fn parse_prompt_line(stripped: str) -> ParsedPrompt fails { gemini_core.GeminiError } {
+    let sep_opt: Option<u64> = try {
+        Option.Some(stripped.find("::")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    match sep_opt {
+        .Some(pos) => {
+            let prompt_part = stripped[0u64..pos].trim()
+            if prompt_part.is_empty() {
+                fail gemini_core.GeminiError {
+                    kind: .InvalidInput,
+                    message: "Prompts file line has no prompt text before '::': ${stripped}",
+                }
+            }
+            let images_part = stripped[(pos + 2u64)..stripped.len()].clone()
+            let raw_paths = images_part.split(",")
+            let paths: Vec<str> = []
+            let j: u64 = 0u64
+            while j < raw_paths.len() {
+                let p = raw_paths[j].trim()
+                if !p.is_empty() { paths.push(p) }
+                j = j + 1u64
+            }
+            ParsedPrompt { prompt: prompt_part, image_paths: paths }
+        }
+        .None => ParsedPrompt { prompt: stripped.clone(), image_paths: [] },
+    }
+}
+
+pub fn parse_prompts_text(text: str, source_label: str) -> Vec<ParsedPrompt> fails { gemini_core.GeminiError } {
+    let out: Vec<ParsedPrompt> = []
+    let lines = text.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let stripped = lines[i].trim()
+        if !stripped.is_empty() && !stripped.starts_with("#") {
+            out.push(parse_prompt_line(stripped)?)
+        }
+        i = i + 1u64
+    }
+    if out.is_empty() {
+        fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Prompts file contains no prompts: ${source_label}",
+        }
+    }
+    out
+}
+
+pub fn build_batch_jsonl_line(
+    index_1based: u64,
+    prompt: str,
+    ref_parts: [InlineImagePart],
+    aspect_ratio: str,
+    resolution: Option<str>,
+) -> str {
+    let key = format_batch_key(index_1based)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"key\":")
+    gemini_core.push_json_str(mut b, key)
+    b.push_str(",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut b, prompt)
+    b.push_str("}")
+    let i: u64 = 0u64
+    while i < ref_parts.len() {
+        b.push_str(",{\"inline_data\":{\"mime_type\":")
+        gemini_core.push_json_str(mut b, ref_parts[i].mime_type)
+        b.push_str(",\"data\":")
+        gemini_core.push_json_str(mut b, ref_parts[i].data_b64)
+        b.push_str("}}")
+        i = i + 1u64
+    }
+    b.push_str("]}],\"generation_config\":{\"response_modalities\":[\"TEXT\",\"IMAGE\"],\"image_config\":{\"aspect_ratio\":")
+    gemini_core.push_json_str(mut b, aspect_ratio)
+    if resolution is .Some(res) {
+        b.push_str(",\"image_size\":")
+        gemini_core.push_json_str(mut b, res)
+    }
+    b.push_str("}}}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn build_batch_create_payload(file_name: str, display_name: str) -> str {
+    let full_name = if file_name.starts_with("files/") { file_name.clone() } else { "files/${file_name}" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"batch\":{\"displayName\":")
+    gemini_core.push_json_str(mut b, display_name)
+    b.push_str(",\"inputConfig\":{\"fileName\":")
+    gemini_core.push_json_str(mut b, full_name)
+    b.push_str("}}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn normalize_batch_state(raw: str) -> str {
+    if raw.starts_with("BATCH_STATE_") {
+        return "JOB_STATE_${raw[12u64..raw.len()]}"
+    }
+    if raw.is_empty() { return "JOB_STATE_UNKNOWN" }
+    raw.clone()
+}
+
+priv fn read_u64_or_str(v: view std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_str() is .Some(s) {
+        return std.num.parse_u64(s) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    }
+    0u64
+}
+
+priv fn meta_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view("metadata") is .Some(m) {
+        if json_opt_str(m, key) is .Some(s) { return Option.Some(s) }
+    }
+    json_opt_str(v, key)
+}
+
+priv fn meta_stat_u64(v: view std.json.Value, key: str) -> u64 {
+    let m = match v.get_view("metadata") { .Some(x) => x, .None => return 0u64 }
+    let bs = match m.get_view("batchStats") { .Some(x) => x, .None => return 0u64 }
+    match bs.get_view(key) { .Some(c) => read_u64_or_str(c), .None => 0u64 }
+}
+
+priv fn meta_output_file(v: view std.json.Value) -> Option<str> {
+    let m = match v.get_view("metadata") { .Some(x) => x, .None => return Option.None }
+    let o = match m.get_view("output") { .Some(x) => x, .None => return Option.None }
+    match json_opt_str(o, "responsesFile") {
+        .Some(f) => Option.Some(f),
+        .None => json_opt_str(o, "fileName"),
+    }
+}
+
+pub fn parse_batch_job(v: std.json.Value) -> BatchJobInfo {
+    let err_opt: Option<str> = match v.get_view("error") {
+        .Some(ev) => match json_opt_str(ev, "message") {
+            .Some(ms) => Option.Some(ms),
+            .None => Option.Some(ev.encode()),
+        },
+        .None => Option.None,
+    }
+    BatchJobInfo {
+        job_name: json_str_or(v, "name", ""),
+        display_name: meta_opt_str(v, "displayName"),
+        state: normalize_batch_state(meta_opt_str(v, "state") ?? ""),
+        request_count: meta_stat_u64(v, "requestCount"),
+        failed_request_count: meta_stat_u64(v, "failedRequestCount"),
+        create_time: meta_opt_str(v, "createTime") ?? "",
+        update_time: meta_opt_str(v, "updateTime") ?? "",
+        output_file: meta_output_file(v),
+        error: err_opt,
+    }
+}
+
+pub fn parse_batch_list(v: std.json.Value) -> Vec<BatchJobInfo> {
+    let arr_opt: Option<view std.json.Value> = match v.get_view("operations") {
+        .Some(x) => Option.Some(x),
+        .None => v.get_view("batches"),
+    }
+    let out: Vec<BatchJobInfo> = []
+    if arr_opt is .Some(av) {
+        let i: u64 = 0u64
+        while i < av.len() {
+            if av.at_view(i) is .Some(item) {
+                out.push(parse_batch_job(item.clone()))
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn format_batch_status_json(job: BatchJobInfo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"job_name\":")
+    gemini_core.push_json_str(mut b, job.job_name)
+    b.push_str(",\"state\":")
+    gemini_core.push_json_str(mut b, job.state)
+    b.push_str(",\"request_count\":${job.request_count}")
+    b.push_str(",\"create_time\":")
+    gemini_core.push_json_str(mut b, job.create_time)
+    b.push_str(",\"update_time\":")
+    gemini_core.push_json_str(mut b, job.update_time)
+    if job.failed_request_count > 0u64 {
+        b.push_str(",\"failed_request_count\":${job.failed_request_count}")
+    }
+    if job.error is .Some(e) {
+        b.push_str(",\"error\":")
+        gemini_core.push_json_str(mut b, e)
+    }
+    b.push_str("}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}
+
+pub fn format_batch_list_line_json(job: BatchJobInfo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"job_name\":")
+    gemini_core.push_json_str(mut b, job.job_name)
+    b.push_str(",\"display_name\":")
+    push_opt_str_json(mut b, job.display_name)
+    b.push_str(",\"state\":")
+    gemini_core.push_json_str(mut b, job.state)
+    b.push_str(",\"create_time\":")
+    gemini_core.push_json_str(mut b, job.create_time)
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn parse_batch_result_line(line: str) -> BatchResultItem {
+    let parsed = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => {
+            let preview = if line.len() > 120u64 { line[0u64..120u64].clone() } else { line.clone() }
+            return BatchResultItem { key: "?", error: Option.Some("Unparseable result line: ${preview}") }
+        }
+    }
+    let key = meta_opt_str(parsed, "key") ?? "?"
+    if parsed.get_view("response") is .Some(resp_v) {
+        let extracted: Result<ExtractedImage, gemini_core.GeminiError> = try {
+            Result.Ok(extract_generate_response(resp_v.clone(), DEFAULT_MODEL, false)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        return match extracted {
+            .Ok(img) => BatchResultItem {
+                key: key,
+                image_bytes: Option.Some(img.image_bytes),
+                mime_type: Option.Some(img.mime_type),
+            },
+            .Err(err) => BatchResultItem { key: key, error: Option.Some(err.message) },
+        }
+    }
+    let err_msg = match parsed.get_view("error") {
+        .Some(ev) => ev.encode(),
+        .None => "Empty result line",
+    }
+    BatchResultItem { key: key, error: Option.Some(err_msg) }
+}
+
+pub fn parse_batch_results_jsonl(text: str) -> Vec<BatchResultItem> {
+    let out: Vec<BatchResultItem> = []
+    let lines = text.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            out.push(parse_batch_result_line(trimmed))
+        }
+        i = i + 1u64
+    }
+    out
+}

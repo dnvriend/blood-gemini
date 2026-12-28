@@ -1,0 +1,169 @@
+namespace gemini_google_search_tool_core
+
+test "version model resolution and prompt validation" {
+    assert version_line() == "gemini-google-search-tool, version 0.1.0"
+    assert all_model_pairs().len() == 2u64
+    assert resolve_model(.None, false)? == "gemini-2.5-flash"
+    assert resolve_model(.None, true)? == "gemini-2.5-pro"
+    assert resolve_model(.Some("flash"), false)? == "gemini-2.5-flash"
+    assert resolve_model(.Some("pro"), false)? == "gemini-2.5-pro"
+    assert resolve_model(.Some("gemini-2.5-flash-lite"), false)? == "gemini-2.5-flash-lite"
+
+    let bad_model: Result<str, SearchError> = try {
+        Result.Ok(resolve_model(.Some("../evil"), false)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert bad_model.is_err()
+
+    assert validate_prompt_text(.Some("Who won euro 2024?"))? == "Who won euro 2024?"
+    let empty_err: Result<str, SearchError> = try {
+        Result.Ok(validate_prompt_text(.Some(""))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert empty_err.is_err()
+    let none_err: Result<str, SearchError> = try {
+        Result.Ok(validate_prompt_text(.None)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert none_err.is_err()
+}
+
+test "build grounding payload includes google_search tool and escapes text" {
+    let payload = build_grounding_payload("Who won \"Euro 2024\"?")?
+    assert payload.contains("\"tools\":[{\"google_search\":{}}]")
+    assert payload.contains("\\\"Euro 2024\\\"")
+    let parsed = std.json.Value.parse(payload)?
+    assert parsed.get_view("tools").is_some()
+    assert parsed.get_view("contents").is_some()
+}
+
+test "extract grounding metadata and inline citations" {
+    let raw = """
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {"text": "Spain won Euro 2024. "},
+          {"text": "They beat England 2-1."}
+        ]
+      },
+      "groundingMetadata": {
+        "webSearchQueries": ["who won euro 2024", "euro 2024 final score"],
+        "groundingChunks": [
+          {"web": {"uri": "https://uefa.com/euro2024", "title": "uefa.com"}},
+          {"web": {"uri": "https://wikipedia.org/euro2024"}}
+        ],
+        "groundingSupports": [
+          {
+            "segment": {"endIndex": 20, "text": "Spain won Euro 2024."},
+            "groundingChunkIndices": [0]
+          },
+          {
+            "segment": {"startIndex": 21, "endIndex": 43, "text": "They beat England 2-1."},
+            "groundingChunkIndices": [0, 1]
+          }
+        ]
+      }
+    }
+  ]
+}
+"""
+    let doc = std.json.Value.parse(raw)?
+    let resp = extract_search_response(doc)?
+    assert resp.response_text == "Spain won Euro 2024. They beat England 2-1."
+    assert resp.citations.len() == 2u64
+    assert resp.citations[0u64].index == 1u64
+    assert resp.citations[0u64].title == "uefa.com"
+    assert resp.citations[1u64].index == 2u64
+    assert resp.citations[1u64].title == ""
+    assert resp.web_search_queries.len() == 2u64
+    assert resp.grounding_segments.len() == 2u64
+    assert resp.grounding_segments[0u64].start_index == 0u64
+
+    let cited = add_inline_citations(resp.response_text, resp.grounding_segments, resp.citations)
+    assert cited == "Spain won Euro 2024.[1](https://uefa.com/euro2024) They beat England 2-1.[1](https://uefa.com/euro2024), [2](https://wikipedia.org/euro2024)"
+
+    let md = format_response_text(resp, false)
+    assert md.contains("## Citations")
+    assert md.contains("1. [uefa.com](https://uefa.com/euro2024)")
+    assert md.contains("2. [https://wikipedia.org/euro2024](https://wikipedia.org/euro2024)")
+
+    let js_basic = format_response_json(resp, FormatOptions {})
+    assert js_basic.contains("\"response_text\"")
+    assert js_basic.contains("\"citations\"")
+    assert !js_basic.contains("\"grounding_metadata\"")
+
+    let js_meta = format_response_json(resp, FormatOptions { add_citations: true, include_metadata: true })
+    assert js_meta.contains("\"grounding_metadata\"")
+    assert js_meta.contains("\"web_search_queries\"")
+    assert js_meta.contains("\"grounding_chunks\"")
+    assert js_meta.contains("\"grounding_supports\"")
+    assert js_meta.contains("[1](https://uefa.com/euro2024)")
+}
+
+test "utf8 inline citation safety and empty grounding" {
+    let segs = [GroundingSegment {
+        start_index: 0u64,
+        end_index: 4u64,
+        text: "Caf",
+        chunk_indices: [0u64],
+    }]
+    let cits = [Citation { index: 1u64, uri: "https://example.com", title: "Example" }]
+    // "Café!" has 'é' spanning bytes 3..5; offset 4 is mid-character, snapped forward to 5
+    let out = add_inline_citations("Café!", segs, cits)
+    assert out == "Café[1](https://example.com)!"
+
+    let bare_doc = std.json.Value.parse("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}]}")?
+    let bare = extract_search_response(bare_doc)?
+    assert bare.response_text == "Hello"
+    assert bare.citations.is_empty()
+    let bare_json = format_response_json(bare, FormatOptions { include_metadata: true })
+    assert !bare_json.contains("\"citations\"")
+    assert !bare_json.contains("\"grounding_metadata\"")
+    assert format_response_text(bare, false) == "Hello"
+}
+
+test "sparse grounding chunks preserve 1-based chunk alignment" {
+    let raw = """
+{
+  "candidates": [
+    {
+      "content": {"parts": [{"text": "Fact here."}]},
+      "groundingMetadata": {
+        "groundingChunks": [
+          {"web": {"title": "no-uri"}},
+          {"web": {"uri": "https://source2.example", "title": "Source 2"}}
+        ],
+        "groundingSupports": [
+          {
+            "segment": {"startIndex": 0, "endIndex": 10, "text": "Fact here."},
+            "groundingChunkIndices": [1]
+          }
+        ]
+      }
+    }
+  ]
+}
+"""
+    let resp = extract_search_response(std.json.Value.parse(raw)?)?
+    assert resp.citations.len() == 1u64
+    assert resp.citations[0u64].index == 2u64
+    let cited = add_inline_citations(resp.response_text, resp.grounding_segments, resp.citations)
+    assert cited == "Fact here.[2](https://source2.example)"
+}
+
+test "shell completion scripts" {
+    assert shell_completion_script("bash")?.contains("complete -o default")
+    assert shell_completion_script("zsh")?.contains("#compdef gemini-google-search-tool")
+    assert shell_completion_script("fish")?.contains("complete -c gemini-google-search-tool")
+    let bad: Result<str, SearchError> = try {
+        Result.Ok(shell_completion_script("powershell")?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert bad.is_err()
+}

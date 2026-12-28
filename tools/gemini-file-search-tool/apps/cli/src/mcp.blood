@@ -1,0 +1,235 @@
+/// Native stdio MCP server for gemini-file-search-tool over a warm HTTP/TLS pool.
+namespace gemini_file_search_tool_cli
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpCreateStoreArgs {
+    name: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpStoreNameArgs {
+    store: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDeleteStoreArgs {
+    store: str
+    force: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDeleteDocArgs {
+    document_name: str
+    force: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpUploadArgs {
+    store: str
+    patterns: Vec<str>
+    title: str = ""
+    url: str = ""
+    file_name: str = ""
+    max_tokens: u64 = gemini_file_search_tool_core.DEFAULT_MAX_TOKENS
+    max_overlap: u64 = gemini_file_search_tool_core.DEFAULT_MAX_OVERLAP
+    num_workers: u64 = 4u64
+    skip_validation: bool = false
+    ignore_gitignore: bool = false
+    dry_run: bool = false
+    rebuild_cache: bool = false
+    no_wait: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpQueryArgs {
+    store: str
+    prompt: str
+    model: str = gemini_file_search_tool_core.DEFAULT_MODEL
+    metadata_filter: str = ""
+    thinking_level: str = ""
+    include_grounding: bool = false
+    show_cost: bool = false
+    enhance_mode: str = ""
+    enhancement_model: str = gemini_file_search_tool_core.DEFAULT_MODEL
+    dry_run_enhancement: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpCacheReportArgs {
+    store: str
+    pending_only: bool = false
+    errors_only: bool = false
+    completed_only: bool = false
+    all: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSyncCacheArgs {
+    store: str
+    num_workers: u64 = 4u64
+}
+
+const SCHEMA_EMPTY: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+const SCHEMA_CREATE_STORE: str = r#"{"type":"object","properties":{"name":{"type":"string","description":"Display name for the new file search store."}},"required":["name"],"additionalProperties":false}"#
+const SCHEMA_STORE_NAME: str = r#"{"type":"object","properties":{"store":{"type":"string","description":"Store resource name (fileSearchStores/...) or display name."}},"required":["store"],"additionalProperties":false}"#
+const SCHEMA_DELETE_STORE: str = r#"{"type":"object","properties":{"store":{"type":"string","description":"Store resource name or display name."},"force":{"type":"boolean","description":"Force delete even if store has documents."}},"required":["store"],"additionalProperties":false}"#
+const SCHEMA_DELETE_DOC: str = r#"{"type":"object","properties":{"document_name":{"type":"string","description":"Full document resource name (fileSearchStores/.../documents/...)."},"force":{"type":"boolean"}},"required":["document_name"],"additionalProperties":false}"#
+const SCHEMA_UPLOAD: str = r#"{"type":"object","properties":{"store":{"type":"string","description":"Target store resource name or display name."},"patterns":{"type":"array","items":{"type":"string"},"description":"File paths or glob patterns (e.g. ['src/**/*.py'])."},"title":{"type":"string"},"url":{"type":"string"},"file_name":{"type":"string"},"max_tokens":{"type":"integer"},"max_overlap":{"type":"integer"},"num_workers":{"type":"integer"},"skip_validation":{"type":"boolean"},"ignore_gitignore":{"type":"boolean"},"dry_run":{"type":"boolean"},"rebuild_cache":{"type":"boolean"},"no_wait":{"type":"boolean"}},"required":["store","patterns"],"additionalProperties":false}"#
+const SCHEMA_QUERY: str = r#"{"type":"object","properties":{"store":{"type":"string","description":"Store resource name or display name."},"prompt":{"type":"string","description":"Natural language RAG query."},"model":{"type":"string","description":"Model alias (flash, pro, 3-flash, 3-pro, 3.8-flash) or full Gemini model ID."},"metadata_filter":{"type":"string","description":"Optional metadata filter expression."},"thinking_level":{"type":"string","description":"Gemini 3 thinking level: minimal, low, medium, high."},"include_grounding":{"type":"boolean","description":"Include grounding_metadata citation chunks."},"show_cost":{"type":"boolean","description":"Include estimated_cost breakdown."},"enhance_mode":{"type":"string","description":"Optional query enhancement: generic, code-rag, obsidian."},"enhancement_model":{"type":"string"},"dry_run_enhancement":{"type":"boolean"}},"required":["store","prompt"],"additionalProperties":false}"#
+const SCHEMA_CACHE_REPORT: str = r#"{"type":"object","properties":{"store":{"type":"string"},"pending_only":{"type":"boolean"},"errors_only":{"type":"boolean"},"completed_only":{"type":"boolean"},"all":{"type":"boolean"}},"required":["store"],"additionalProperties":false}"#
+const SCHEMA_SYNC_CACHE: str = r#"{"type":"object","properties":{"store":{"type":"string"},"num_workers":{"type":"integer"}},"required":["store"],"additionalProperties":false}"#
+
+priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [
+            mcp.Tool.new("store_list", "List all Gemini File Search stores.", mcp.Schema.parse(SCHEMA_EMPTY)?)
+            mcp.Tool.new("store_create", "Create a new Gemini File Search store.", mcp.Schema.parse(SCHEMA_CREATE_STORE)?)
+            mcp.Tool.new("store_get", "Get details and document count for a File Search store.", mcp.Schema.parse(SCHEMA_STORE_NAME)?)
+            mcp.Tool.new("store_delete", "Delete a File Search store and remove its local upload cache.", mcp.Schema.parse(SCHEMA_DELETE_STORE)?)
+            mcp.Tool.new("document_list", "List all documents in a File Search store.", mcp.Schema.parse(SCHEMA_STORE_NAME)?)
+            mcp.Tool.new("document_delete", "Delete a single document from a File Search store.", mcp.Schema.parse(SCHEMA_DELETE_DOC)?)
+            mcp.Tool.new("upload_files", "Upload files or glob patterns concurrently to a File Search store with local mtime+SHA256 caching.", mcp.Schema.parse(SCHEMA_UPLOAD)?)
+            mcp.Tool.new("query_store", "Query a File Search store with natural language, optional citations, metadata filter, and cost tracking.", mcp.Schema.parse(SCHEMA_QUERY)?)
+            mcp.Tool.new("cache_report", "Inspect local upload cache status for a File Search store.", mcp.Schema.parse(SCHEMA_CACHE_REPORT)?)
+            mcp.Tool.new("sync_cache", "Poll and sync pending async upload operations for a store.", mcp.Schema.parse(SCHEMA_SYNC_CACHE)?)
+        ]
+    })?
+}
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = build_mcp_catalog()?
+        let config = mcp.Session.Config.new(
+            gemini_file_search_tool_core.APP_NAME.clone(),
+            gemini_file_search_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini File Search RAG server over a warm HTTP/TLS pool. Use store_list/store_create first, upload_files to index documents/code, and query_store (with include_grounding=true for citations) to search.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn opt_nonempty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+priv fn handle_mcp_query(a: McpQueryArgs) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let args: Vec<str> = [a.prompt.clone(), "--store", a.store.clone(), "--query-model", a.model.clone()]
+    if !a.metadata_filter.is_empty() { args.push("--metadata-filter"); args.push(a.metadata_filter.clone()) }
+    if !a.thinking_level.is_empty() { args.push("--thinking-level"); args.push(a.thinking_level.clone()) }
+    if a.include_grounding { args.push("--query-grounding-metadata") }
+    if a.show_cost { args.push("--show-cost") }
+    if !a.enhance_mode.is_empty() {
+        args.push("--enhance-mode")
+        args.push(a.enhance_mode.clone())
+        args.push("--enhancement-model")
+        args.push(a.enhancement_model.clone())
+    }
+    if a.dry_run_enhancement { args.push("--dry-run-enhancement") }
+    cmd_query(args)?
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try {
+        match call.name {
+            "store_list" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                let out = cmd_list_stores([])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "store_create" => {
+                let a = call.decode<McpCreateStoreArgs>()?
+                let out = cmd_create_store([a.name])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "store_get" => {
+                let a = call.decode<McpStoreNameArgs>()?
+                let out = cmd_get_store([a.store])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "store_delete" => {
+                let a = call.decode<McpDeleteStoreArgs>()?
+                let args: Vec<str> = [a.store]
+                if a.force { args.push("--force") }
+                let out = cmd_delete_store(args)?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "document_list" => {
+                let a = call.decode<McpStoreNameArgs>()?
+                let out = cmd_list_documents(["--store", a.store])?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "document_delete" => {
+                let a = call.decode<McpDeleteDocArgs>()?
+                let args: Vec<str> = [a.document_name]
+                if a.force { args.push("--force") }
+                let out = cmd_delete_document(args)?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "upload_files" => {
+                let a = call.decode<McpUploadArgs>()?
+                let out = execute_upload(UploadOpts {
+                    patterns: a.patterns,
+                    store_name: a.store,
+                    title: opt_nonempty(a.title),
+                    url: opt_nonempty(a.url),
+                    file_name: opt_nonempty(a.file_name),
+                    max_tokens: a.max_tokens,
+                    max_overlap: a.max_overlap,
+                    num_workers: a.num_workers,
+                    skip_validation: a.skip_validation,
+                    ignore_gitignore: a.ignore_gitignore,
+                    dry_run: a.dry_run,
+                    rebuild_cache: a.rebuild_cache,
+                    no_wait: a.no_wait,
+                })?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "query_store" => {
+                let a = call.decode<McpQueryArgs>()?
+                let out = handle_mcp_query(a)?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "cache_report" => {
+                let a = call.decode<McpCacheReportArgs>()?
+                let out = execute_cache_report(a.store, gemini_file_search_tool_core.CacheReportFilter {
+                    pending_only: a.pending_only,
+                    errors_only: a.errors_only,
+                    completed_only: a.completed_only,
+                    show_all: a.all,
+                }, false, .None)
+                mcp.Tool.Result.text(out.stdout)
+            }
+            "sync_cache" => {
+                let a = call.decode<McpSyncCacheArgs>()?
+                let out = execute_sync_cache(a.store, a.num_workers, false, 0u64, .None)?
+                mcp.Tool.Result.text(out.stdout)
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

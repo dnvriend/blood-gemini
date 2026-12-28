@@ -1,0 +1,160 @@
+/// Pure core types, model resolution, prompt validation, and shell completions for Gemini Google Search Grounding.
+namespace gemini_google_search_tool_core
+
+pub const APP_NAME: str = "gemini-google-search-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL: str = "gemini-2.5-flash"
+pub const PRO_MODEL: str = "gemini-2.5-pro"
+
+pub struct SearchError {
+    pub message: str
+}
+
+impl std.Show for SearchError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Citation {
+    pub index: u64
+    pub uri: str
+    pub title: str
+}
+
+@derive(std.Json, Eq)
+pub struct GroundingSegment {
+    pub start_index: u64
+    pub end_index: u64
+    pub text: str
+    pub chunk_indices: Vec<u64>
+}
+
+pub struct SearchResponse {
+    pub response_text: str
+    pub citations: Vec<Citation>
+    pub web_search_queries: Vec<str>
+    pub grounding_segments: Vec<GroundingSegment>
+}
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub fn all_model_pairs() -> Vec<(str, str)> {
+    [
+        ("flash", DEFAULT_MODEL),
+        ("pro", PRO_MODEL),
+    ]
+}
+
+pub fn resolve_model(model: Option<str>, pro: bool) -> str fails { SearchError } {
+    if model is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail SearchError { message: "Model name cannot be empty." }
+        }
+        if trimmed == "flash" { return DEFAULT_MODEL.clone() }
+        if trimmed == "pro" { return PRO_MODEL.clone() }
+        if trimmed.contains("/") || trimmed.contains("..") || trimmed.contains(" ") {
+            fail SearchError { message: "Invalid model name '${trimmed}'." }
+        }
+        return trimmed
+    }
+    if pro { PRO_MODEL.clone() } else { DEFAULT_MODEL.clone() }
+}
+
+pub fn validate_prompt_text(prompt: Option<str>) -> str fails { SearchError } {
+    if prompt is .Some(p) {
+        if !p.trim().is_empty() {
+            return p.clone()
+        }
+    }
+    fail SearchError {
+        message: "No prompt provided. Either provide PROMPT argument or use --stdin flag.\nExamples:\n  gemini-google-search-tool query 'Who won euro 2024?'\n  echo 'Who won euro 2024?' | gemini-google-search-tool query --stdin",
+    }
+}
+
+pub fn shell_completion_script(shell: str) -> str fails { SearchError } {
+    if shell == "bash" {
+        return """
+_gemini_google_search_tool_completion() {
+    local cur prev words cword
+    COMPREPLY=()
+    cur="$${COMP_WORDS[COMP_CWORD]}"
+    prev="$${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ $${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $$(compgen -W "query completion guide mcp --version --help" -- "$${cur}") )
+        return 0
+    fi
+    case "$${COMP_WORDS[1]}" in
+        query)
+            COMPREPLY=( $$(compgen -W "--stdin -s --add-citations --pro --model -m --text -t --verbose -v --metadata --api-key --json --dry-run --help" -- "$${cur}") )
+            ;;
+        completion)
+            COMPREPLY=( $$(compgen -W "bash zsh fish --help" -- "$${cur}") )
+            ;;
+    esac
+}
+complete -o default -F _gemini_google_search_tool_completion gemini-google-search-tool
+"""
+    }
+    if shell == "zsh" {
+        return """
+#compdef gemini-google-search-tool
+
+_gemini_google_search_tool() {
+    local -a commands
+    commands=(
+        'query:Query Gemini with Google Search grounding'
+        'completion:Generate shell completion script'
+        'guide:Print 1-screen agent cheat sheet'
+        'mcp:Run native stdio MCP server'
+    )
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        return
+    fi
+    case "$$words[2]" in
+        query)
+            _arguments \\
+                '(-s --stdin)'{-s,--stdin}'[Read prompt from stdin]' \\
+                '--add-citations[Add inline citations to response text]' \\
+                '--pro[Use gemini-2.5-pro model]' \\
+                '(-m --model)'{-m,--model}'[Gemini model name or alias]:model:(flash pro gemini-2.5-flash gemini-2.5-pro)' \\
+                '(-t --text)'{-t,--text}'[Output markdown format instead of JSON]' \\
+                '(-v --verbose)'{-v,--verbose}'[Increase verbosity (-v INFO, -vv DEBUG+metadata, -vvv TRACE)]' \\
+                '--metadata[Include grounding_metadata in JSON output]' \\
+                '--api-key[Override GEMINI_API_KEY]:key:' \\
+                '--json[Emit structured JSON output/errors]' \\
+                '--dry-run[Print API request payload without calling Gemini]'
+            ;;
+        completion)
+            _values 'shell' bash zsh fish
+            ;;
+    esac
+}
+compdef _gemini_google_search_tool gemini-google-search-tool
+"""
+    }
+    if shell == "fish" {
+        return """
+complete -c gemini-google-search-tool -f
+complete -c gemini-google-search-tool -n "__fish_use_subcommand" -a "query" -d "Query Gemini with Google Search grounding"
+complete -c gemini-google-search-tool -n "__fish_use_subcommand" -a "completion" -d "Generate shell completion script"
+complete -c gemini-google-search-tool -n "__fish_use_subcommand" -a "guide" -d "Print 1-screen agent cheat sheet"
+complete -c gemini-google-search-tool -n "__fish_use_subcommand" -a "mcp" -d "Run native stdio MCP server"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -s s -l stdin -d "Read prompt from stdin"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -l add-citations -d "Add inline citations"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -l pro -d "Use gemini-2.5-pro"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -s m -l model -r -d "Model name or alias"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -s t -l text -d "Output markdown format"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -s v -l verbose -d "Verbose output"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -l metadata -d "Include grounding_metadata in JSON"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from query" -l dry-run -d "Print API payload only"
+complete -c gemini-google-search-tool -n "__fish_seen_subcommand_from completion" -a "bash zsh fish" -d "Shell type"
+"""
+    }
+    fail SearchError { message: "Unsupported shell '${shell}'. Choose one of: bash, zsh, fish" }
+}

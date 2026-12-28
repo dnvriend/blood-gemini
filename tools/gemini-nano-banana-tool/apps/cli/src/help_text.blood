@@ -1,0 +1,135 @@
+/// Help screens, agent guide, and shell completion scripts for gemini-nano-banana-tool.
+namespace gemini_nano_banana_tool_cli
+
+pub fn root_help_text() -> str {
+    """
+Usage: gemini-nano-banana-tool [OPTIONS] COMMAND [ARGS]...
+
+Gemini Nano Banana Tool - Native Blood CLI & MCP server for Gemini 3.x image generation.
+
+Commands:
+  generate            Generate images from text prompts and optional reference images
+  edit                Edit an existing image using natural language instructions
+  chat                Multi-turn image generation & editing with session persistence
+  batch               Batch API: async bulk image generation at 50% cost
+  promptgen           Enhance simple descriptions into detailed image prompts
+  list-models         List supported Nano Banana models, pricing, and limits (alias: models)
+  list-aspect-ratios  List supported aspect ratios and 1K resolutions (alias: aspect-ratios)
+  info                Inspect a local image file (format, dimensions, channels, alpha)
+  completion          Generate shell completion script (bash, zsh, fish)
+  guide               One-screen agent cheat sheet (models, flags, exit codes, MCP tools)
+  mcp                 Run native stdio MCP server over a warm HTTP/TLS pool
+
+Global Options:
+  --version, -V       Show version and exit
+  --help, -h          Show this help message and exit
+  --json              Emit machine-readable JSON output (and structured JSON errors)
+
+Examples:
+  gemini-nano-banana-tool generate "A cat in a wizard hat" -o cat.png
+  gemini-nano-banana-tool generate "Epic vista" -o wide.webp -a 16:9 -r 4K
+  gemini-nano-banana-tool edit "Add sunglasses" -i cat.png -o cool_cat.png
+  gemini-nano-banana-tool batch submit -f prompts.txt --dry-run
+  gemini-nano-banana-tool list-models
+
+Run 'gemini-nano-banana-tool guide' for the compact agent reference.
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-nano-banana-tool v3.1.0 — Agent Quick Guide
+==================================================
+Auth:    GEMINI_API_KEY (or GOOGLE_API_KEY) env var, or --api-key KEY
+Default: gemini-nano-banana-2.1 (1K-4K, 14 aspect ratios, up to 14 refs, web+image search)
+
+Models (pass full ID or short alias to -m/--model):
+  lite  | gemini-3.1-flash-lite-image   1K only, 10 ratios, no search, ~$$30/1M tok (~$$0.034/img)
+  2.1   | gemini-nano-banana-2.1        1K/2K/4K, 14 ratios, web+img search, ~$$30/1M tok (DEFAULT)
+  flash | gemini-3.1-flash-image        512/1K/2K/4K, 14 ratios, web+img search, ~$$60/1M tok
+  pro   | gemini-3-pro-image            1K/2K/4K, 10 ratios, web search, best text, ~$$120/1M tok
+
+Commands:
+  generate [PROMPT] -o OUT [-a RATIO] [-r 512|1K|2K|4K] [-m MODEL] [-i REF ...]
+           [--search] [--image-search] [--thinking-level minimal|high] [--include-thoughts]
+           [--promptgen] [--promptgen-template TPL] [--quality 1-100] [--dry-run]
+  edit     [PROMPT] -i IN -o OUT [-a RATIO] [-r RES] [-m MODEL] [--dry-run]
+  chat     [PROMPT] [-o DIR] [--session FILE.json] [-a RATIO] [-r RES] [-m MODEL] [--search] [--dry-run]
+  batch    submit -f PROMPTS.txt [-m MODEL] [-a RATIO] [-r RES] [-n NAME] [--dry-run]
+           status <job> | results <job> -o DIR | list | cancel <job> | delete <job>
+  promptgen [DESC] [-t TPL] [-c CAT] [-s STYLE] [--list-templates] [--json] [--show-analysis]
+  list-models [--json] | list-aspect-ratios [-m MODEL] [--json] | info <FILE> [--json]
+  mcp      Native stdio MCP server (generate_image, edit_image, enhance_prompt, inspect_image,
+           list_models, list_aspect_ratios, list_templates, batch_submit, batch_status, batch_list)
+
+Output Formats (native Blood image encoder, zero Pillow):
+  Saving to .png, .jpg/.jpeg, .webp, .gif, or .bmp auto-converts when needed (--quality for JPEG).
+
+Exit Codes:
+  0 = success | 1 = validation/auth/API/generation failure | 2 = unknown command or CLI usage error
+"""
+}
+
+pub fn batch_help_text() -> str {
+    """
+Usage: gemini-nano-banana-tool batch COMMAND [ARGS]...
+
+Batch API: async bulk image generation at 50% cost.
+
+Commands:
+  submit   Submit a prompts file as an async Batch API job (--dry-run supported)
+  status   Print a batch job's current state as JSON (one-shot, no polling)
+  results  Download a succeeded job's images into a directory (-o DIR)
+  list     List recent batch jobs as JSON lines
+  cancel   Cancel a running batch job
+  delete   Delete a batch job
+
+Examples:
+  gemini-nano-banana-tool batch submit -f prompts.txt --dry-run
+  gemini-nano-banana-tool batch status batches/123456
+  gemini-nano-banana-tool batch results batches/123456 -o ./out
+"""
+}
+
+pub fn completion_script(shell: str) -> str fails { CliError } {
+    if shell == "bash" {
+        return """
+_gemini_nano_banana_tool_complete() {
+    local cur="$${COMP_WORDS[COMP_CWORD]}"
+    if [[ $${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $$(compgen -W "generate edit chat batch promptgen list-models list-aspect-ratios info completion guide mcp" -- "$$cur") )
+    fi
+}
+complete -F _gemini_nano_banana_tool_complete gemini-nano-banana-tool
+"""
+    }
+    if shell == "zsh" {
+        return """
+#compdef gemini-nano-banana-tool
+_gemini_nano_banana_tool() {
+    local -a commands
+    commands=(
+        'generate:Generate images from text prompts'
+        'edit:Edit an existing image with natural language'
+        'chat:Multi-turn iterative image generation'
+        'batch:Async bulk image generation at 50% cost'
+        'promptgen:Enhance simple descriptions into detailed prompts'
+        'list-models:List supported Nano Banana models'
+        'list-aspect-ratios:List supported aspect ratios'
+        'info:Inspect local image dimensions and format'
+        'completion:Generate shell completion script'
+        'guide:One-screen agent cheat sheet'
+        'mcp:Run native stdio MCP server'
+    )
+    _describe 'command' commands
+}
+compdef _gemini_nano_banana_tool gemini-nano-banana-tool
+"""
+    }
+    if shell == "fish" {
+        return """
+complete -c gemini-nano-banana-tool -n '__fish_use_subcommand' -a 'generate edit chat batch promptgen list-models list-aspect-ratios info completion guide mcp'
+"""
+    }
+    fail usage_err("Unsupported shell: ${shell}. Choose bash, zsh, or fish.")
+}

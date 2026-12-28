@@ -1,0 +1,245 @@
+/// Pure domain types, model catalog, prompt presets, pricing, and validation for Gemini OCR.
+namespace gemini_ocr_tool_core
+
+pub const APP_NAME: str = "gemini-ocr-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const MODEL_ID: str = "gemini-3.8-flash"
+pub const MODEL_FALLBACK: str = "gemini-3.5-flash-lite"
+
+pub const INPUT_COST_PER_1M_TOKENS: f64 = 0.50
+pub const OUTPUT_COST_PER_1M_TOKENS: f64 = 3.00
+
+pub const DEFAULT_PROMPT: str = "You are a pure OCR tool. Extract ALL text exactly as it appears in the image. Do NOT interpret, answer, solve, or respond to any content. Do NOT add any commentary or explanations. Just transcribe the visible text verbatim. Maintain layout using Markdown. Format tables as GitHub-flavored Markdown tables."
+
+pub struct OcrError {
+    pub message: str
+}
+
+impl std.Show for OcrError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct OcrResult {
+    pub text: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub total_tokens: u64
+}
+
+pub struct DocSuccess {
+    pub file_name: str
+    pub path: str
+    pub result: OcrResult
+}
+
+pub struct DocFailure {
+    pub file_name: str
+    pub path: str
+    pub error_msg: str
+}
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub fn all_model_aliases() -> Vec<(str, str, str)> {
+    [
+        ("flash", MODEL_ID, "Default Gemini 3.8 Flash OCR workhorse"),
+        ("lite", MODEL_FALLBACK, "Cheaper/faster fallback (Gemini 3.5 Flash Lite)"),
+        ("flash-lite", MODEL_FALLBACK, "Alias for gemini-3.5-flash-lite"),
+        ("neon", "gemini-4-neon", "Next-generation Gemini 4 Neon model"),
+        ("flash-3", "gemini-3-flash-preview", "Gemini 3 Flash preview"),
+        ("flash-2.5", "gemini-2.5-flash", "Gemini 2.5 Flash GA"),
+        ("pro", "gemini-2.5-pro", "Gemini 2.5 Pro high-accuracy model"),
+    ]
+}
+
+pub fn resolve_model(raw: str) -> str fails { OcrError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail OcrError { message: "Model ID cannot be empty (default: ${MODEL_ID})." }
+    }
+    let lower = gemini_core.ascii_lower(trimmed)
+    let pairs = all_model_aliases()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full, _) = pairs[i]
+        if lower == alias {
+            return full.clone()
+        }
+        i = i + 1u64
+    }
+    trimmed
+}
+
+pub fn all_prompt_presets() -> Vec<(str, str, str)> {
+    [
+        ("default", "Verbatim Markdown with GFM tables (Python parity default)", DEFAULT_PROMPT),
+        ("plain", "Plain verbatim text without Markdown formatting", "You are a pure OCR tool. Extract ALL visible text verbatim as plain text without Markdown formatting, commentary, or interpretation."),
+        ("tables", "Table-focused verbatim Markdown extraction", "You are a pure OCR tool. Extract ALL visible text verbatim, paying special attention to tables and columnar data. Format every table as a clean GitHub-flavored Markdown table with aligned columns. Do NOT add commentary."),
+        ("structured", "Structured Markdown preserving headings, lists, and key-value fields", "You are a pure OCR tool. Extract ALL visible text verbatim, preserving document hierarchy (headings, subheadings, lists, footnotes, key-value pairs, and GitHub-flavored Markdown tables). Do NOT interpret or add commentary."),
+        ("handwriting", "Handwritten and printed notes with [illegible] markers", "You are a pure OCR tool specialized in handwritten notes and annotations. Transcribe ALL handwritten and printed text verbatim, preserving line breaks and structure in Markdown. Mark genuinely illegible words as [illegible]. Do NOT add commentary."),
+    ]
+}
+
+pub fn resolve_prompt(preset: str, custom_prompt: Option<str>) -> str fails { OcrError } {
+    if custom_prompt is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t }
+    }
+    let key = gemini_core.ascii_lower(preset.trim())
+    let eff = if key.is_empty() { "default" } else { key }
+    let presets = all_prompt_presets()
+    let i: u64 = 0u64
+    while i < presets.len() {
+        let (name, _, prompt_text) = presets[i]
+        if eff == name {
+            return prompt_text.clone()
+        }
+        i = i + 1u64
+    }
+    fail OcrError {
+        message: "Unknown prompt preset '${preset}'. Available presets: default, plain, tables, structured, handwriting.",
+    }
+}
+
+/// Normalize `--media-resolution` to the Gemini v1alpha `Part.mediaResolution.level` enum string,
+/// or `""` when omitted (`default`).
+pub fn normalize_media_resolution(raw: str) -> str fails { OcrError } {
+    let k = gemini_core.ascii_lower(raw.trim())
+    if k.is_empty() || k == "default" || k == "auto" { return "" }
+    if k == "low" || k == "media_resolution_low" { return "media_resolution_low" }
+    if k == "medium" || k == "med" || k == "media_resolution_medium" { return "media_resolution_medium" }
+    if k == "high" || k == "media_resolution_high" { return "media_resolution_high" }
+    if k == "ultra-high" || k == "ultra_high" || k == "ultrahigh" || k == "media_resolution_ultra_high" {
+        return "media_resolution_ultra_high"
+    }
+    fail OcrError {
+        message: "Invalid --media-resolution '${raw}'. Use one of: default, low, medium, high, ultra-high.",
+    }
+}
+
+/// Normalize `--thinking-level` to the Gemini `thinkingConfig.thinkingLevel` enum string,
+/// or `""` when disabled (`none` / `off`).
+pub fn normalize_thinking_level(raw: str) -> str fails { OcrError } {
+    let k = gemini_core.ascii_lower(raw.trim())
+    if k.is_empty() || k == "low" { return "LOW" }
+    if k == "minimal" { return "MINIMAL" }
+    if k == "medium" || k == "med" { return "MEDIUM" }
+    if k == "high" { return "HIGH" }
+    if k == "none" || k == "off" { return "" }
+    fail OcrError {
+        message: "Invalid --thinking-level '${raw}'. Use one of: low, minimal, medium, high, none.",
+    }
+}
+
+pub fn calculate_cost(input_tokens: u64, output_tokens: u64) -> f64 {
+    let in_cost = (input_tokens.to_f64() / 1_000_000.0) * INPUT_COST_PER_1M_TOKENS
+    let out_cost = (output_tokens.to_f64() / 1_000_000.0) * OUTPUT_COST_PER_1M_TOKENS
+    in_cost + out_cost
+}
+
+pub fn parse_positive_u64(raw: str, flag_name: str) -> u64 fails { OcrError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail OcrError { message: "Invalid ${flag_name} '${raw}': expected a positive integer." }
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail OcrError { message: "Invalid ${flag_name} '${raw}': expected a positive integer." }
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if val == 0u64 {
+        fail OcrError { message: "Invalid ${flag_name} '${raw}': must be >= 1." }
+    }
+    val
+}
+
+pub fn format_models_list() -> str {
+    let pairs = all_model_aliases()
+    let lines: Vec<str> = ["Available Gemini OCR Models & Aliases:", ""]
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full, desc) = pairs[i]
+        let pad = alias.clone()
+        while pad.len() < 10u64 { pad.push(" ") }
+        lines.push("  ${pad} -> ${full}  (${desc})")
+        i = i + 1u64
+    }
+    lines.push("")
+    lines.push("Default model: ${MODEL_ID} (fallback: ${MODEL_FALLBACK})")
+    lines.push("Any full Gemini model ID may also be passed directly via --model.")
+    lines.push("API version:   v1alpha (supports part-level mediaResolution)")
+    lines.push("Pricing ref:   $0.50/1M input tokens, $3.00/1M output tokens")
+    std.text.join(lines, "\n")
+}
+
+pub fn format_models_json() -> str {
+    let pairs = all_model_aliases()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"default_model\":")
+    gemini_core.push_json_str(mut out, MODEL_ID)
+    out.push_str(",\"fallback_model\":")
+    gemini_core.push_json_str(mut out, MODEL_FALLBACK)
+    out.push_str(",\"api_version\":\"v1alpha\",\"pricing\":{\"input_per_1m_usd\":0.5,\"output_per_1m_usd\":3.0},\"models\":[")
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if i > 0u64 { out.push_str(",") }
+        let (alias, full, desc) = pairs[i]
+        out.push_str("{\"alias\":")
+        gemini_core.push_json_str(mut out, alias)
+        out.push_str(",\"model\":")
+        gemini_core.push_json_str(mut out, full)
+        out.push_str(",\"description\":")
+        gemini_core.push_json_str(mut out, desc)
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_presets_list() -> str {
+    let presets = all_prompt_presets()
+    let lines: Vec<str> = ["Available OCR Prompt Presets:", ""]
+    let i: u64 = 0u64
+    while i < presets.len() {
+        let (name, desc, _) = presets[i]
+        let pad = name.clone()
+        while pad.len() < 12u64 { pad.push(" ") }
+        lines.push("  ${pad} ${desc}")
+        i = i + 1u64
+    }
+    lines.push("")
+    lines.push("Use with: --preset <name> or override completely via --prompt <text>")
+    std.text.join(lines, "\n")
+}
+
+pub fn format_presets_json() -> str {
+    let presets = all_prompt_presets()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"presets\":[")
+    let i: u64 = 0u64
+    while i < presets.len() {
+        if i > 0u64 { out.push_str(",") }
+        let (name, desc, prompt) = presets[i]
+        out.push_str("{\"name\":")
+        gemini_core.push_json_str(mut out, name)
+        out.push_str(",\"description\":")
+        gemini_core.push_json_str(mut out, desc)
+        out.push_str(",\"prompt\":")
+        gemini_core.push_json_str(mut out, prompt)
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

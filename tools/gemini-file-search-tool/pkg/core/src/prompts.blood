@@ -1,0 +1,70 @@
+/// Query enhancement prompt templates (generic, code-rag, obsidian) matching Python parity.
+namespace gemini_file_search_tool_core
+
+pub fn validate_enhance_mode(raw: str) -> str fails { FsError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "generic" || lower == "code-rag" || lower == "obsidian" {
+        return lower
+    }
+    fail FsError {
+        message: "Invalid enhancement mode '${raw}'. Must be one of: generic, code-rag, obsidian",
+    }
+}
+
+pub fn build_enhancement_prompt(mode: str, user_query: str) -> str fails { FsError } {
+    let norm = validate_enhance_mode(mode)?
+    if norm == "generic" {
+        return """
+You are a RAG query optimization expert. Your task is to transform a user's query into a more detailed and semantically rich query that will improve retrieval from a vector database. Focus on adding relevant keywords, clarifying intent, and expanding on the original concept.
+
+**Example 1:**
+Original Query: database connection issues
+Optimized Query: How to diagnose and resolve common database connection errors in a Python application using SQLAlchemy, including handling timeouts, authentication failures, and network problems.
+
+**Example 2:**
+Original Query: file search tool
+Optimized Query: Implementing a high-performance file search utility in Python, focusing on efficient directory traversal, multithreading for speed, and using libraries like 'glob' and 'os.walk'.
+
+---
+
+Original Query: ${user_query}
+Optimized Query:
+"""
+    }
+    if norm == "code-rag" {
+        return """
+You are a code search optimization expert. Transform the user's query into a single optimized version for searching a codebase with semantic RAG. The new query should be detailed, include relevant technical terms, and anticipate the kind of code snippets or documentation the user is looking for.
+
+**Example 1:**
+Original Query: how to read file
+Optimized Query: Example of how to read a file in Python using a 'with open()' statement to ensure the file is properly closed, including error handling for 'FileNotFoundError'. Provide file path, function name, and line numbers where this is implemented in the codebase.
+
+**Example 2:**
+Original Query: react state management
+Optimized Query: Best practices for state management in a large-scale React application, comparing the use of Context API, Redux Toolkit, and Zustand for managing global application state. Show implementations with file paths, component names, and how state is shared between components.
+
+**IMPORTANT**: Output ONLY the optimized query, nothing else. Do NOT provide multiple options or explanations.
+
+---
+
+Original Query: ${user_query}
+Optimized Query:
+"""
+    }
+    """
+You are a personal knowledge management expert, optimizing queries for an Obsidian vault using semantic search. Your goal is to rephrase the user's query to uncover connections between notes, surface related concepts, and find relevant information across different domains within the vault.
+
+**Example 1:**
+Original Query: productivity tips
+Optimized Query: What are the most effective productivity techniques and mental models for managing daily tasks, inspired by concepts like Zettelkasten, PARA, and Atomic Habits? Include notes tagged with #productivity, #workflow, or #time-management, and show connections to related concepts like focus, habit-building, and goal-setting.
+
+**Example 2:**
+Original Query: learning python
+Optimized Query: Insights and key concepts related to learning the Python programming language, including notes on data structures, algorithms, and connections to software development principles. Find notes with backlinks to related topics like programming-fundamentals, coding-practice, or software-engineering.
+
+---
+
+Original Query: ${user_query}
+Optimized Query:
+"""
+}

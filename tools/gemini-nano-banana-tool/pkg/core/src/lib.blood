@@ -1,0 +1,450 @@
+/// Pure core catalog, validation, pricing, and formatting for Gemini Nano Banana.
+namespace gemini_nano_banana_tool_core
+
+pub const APP_NAME: str = "gemini-nano-banana-tool"
+pub const APP_VERSION: str = "3.1.0"
+pub const DEFAULT_MODEL: str = "gemini-nano-banana-2.1"
+pub const BATCH_DEFAULT_MODEL: str = "gemini-nano-banana-2.1"
+pub const DEFAULT_PROMPTGEN_MODEL: str = "gemini-3.5-flash"
+pub const DEFAULT_RESOLUTION: str = "1K"
+pub const DEFAULT_ASPECT_RATIO: str = "1:1"
+pub const MAX_REFERENCE_IMAGES: u64 = 14u64
+pub const BATCH_COST_MULTIPLIER: f64 = 0.5
+pub const MAX_BATCH_FILE_BYTES: u64 = 2_147_483_648u64
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub struct ModelSpec {
+    pub id: str
+    pub short_name: str
+    pub description: str
+    pub resolutions_label: str
+    pub cost_per_token: f64
+    pub price_per_million_usd: u64
+    pub max_refs: u64
+    pub batch_supported: bool
+    pub supports_search: bool
+    pub supports_image_search: bool
+    pub supports_thinking_level: bool
+    pub supports_extended_ratios: bool
+}
+
+pub struct AspectRatioSpec {
+    pub ratio: str
+    pub width: u32
+    pub height: u32
+    pub description: str
+    pub flash_only: bool
+}
+
+pub fn all_models() -> Vec<ModelSpec> {
+    [
+        ModelSpec {
+            id: "gemini-3.1-flash-lite-image",
+            short_name: "Nano Banana Lite",
+            description: "Nano Banana Lite - fastest and cheapest, ultra-low latency, 1K only, no search grounding, 10 aspect ratios, up to 14 ref images",
+            resolutions_label: "1K",
+            cost_per_token: 0.00003,
+            price_per_million_usd: 30u64,
+            max_refs: 14u64,
+            batch_supported: true,
+            supports_search: false,
+            supports_image_search: false,
+            supports_thinking_level: false,
+            supports_extended_ratios: false,
+        },
+        ModelSpec {
+            id: "gemini-nano-banana-2.1",
+            short_name: "Nano Banana 2.1",
+            description: "Nano Banana 2.1 - primary high-efficiency workhorse, improved visual quality, text rendering and multi-turn consistency, up to 14 ref images, 1K/2K/4K resolution, 14 aspect ratios, web+image search",
+            resolutions_label: "1K/2K/4K",
+            cost_per_token: 0.00003,
+            price_per_million_usd: 30u64,
+            max_refs: 14u64,
+            batch_supported: true,
+            supports_search: true,
+            supports_image_search: true,
+            supports_thinking_level: true,
+            supports_extended_ratios: true,
+        },
+        ModelSpec {
+            id: "gemini-3.1-flash-image",
+            short_name: "Nano Banana 2",
+            description: "Nano Banana 2 - high-efficiency, speed-optimized, up to 14 ref images, 512/1K/2K/4K resolution, 14 aspect ratios, web+image search",
+            resolutions_label: "512/1K/2K/4K",
+            cost_per_token: 0.00006,
+            price_per_million_usd: 60u64,
+            max_refs: 14u64,
+            batch_supported: true,
+            supports_search: true,
+            supports_image_search: true,
+            supports_thinking_level: true,
+            supports_extended_ratios: true,
+        },
+        ModelSpec {
+            id: "gemini-3-pro-image",
+            short_name: "Nano Banana Pro",
+            description: "Nano Banana Pro - professional asset production with thinking, up to 14 ref images, 1K/2K/4K resolution, 10 aspect ratios",
+            resolutions_label: "1K/2K/4K",
+            cost_per_token: 0.00012,
+            price_per_million_usd: 120u64,
+            max_refs: 14u64,
+            batch_supported: true,
+            supports_search: true,
+            supports_image_search: false,
+            supports_thinking_level: false,
+            supports_extended_ratios: false,
+        },
+    ]
+}
+
+pub fn all_aspect_ratios() -> Vec<AspectRatioSpec> {
+    [
+        AspectRatioSpec { ratio: "1:1", width: 1024u32, height: 1024u32, description: "Square (Instagram post, social media)", flash_only: false },
+        AspectRatioSpec { ratio: "16:9", width: 1376u32, height: 768u32, description: "Widescreen (YouTube thumbnail, desktop)", flash_only: false },
+        AspectRatioSpec { ratio: "9:16", width: 768u32, height: 1376u32, description: "Vertical (Instagram story, TikTok, mobile)", flash_only: false },
+        AspectRatioSpec { ratio: "4:3", width: 1200u32, height: 896u32, description: "Traditional (classic photography)", flash_only: false },
+        AspectRatioSpec { ratio: "3:4", width: 896u32, height: 1200u32, description: "Portrait orientation", flash_only: false },
+        AspectRatioSpec { ratio: "3:2", width: 1264u32, height: 848u32, description: "DSLR photography", flash_only: false },
+        AspectRatioSpec { ratio: "2:3", width: 848u32, height: 1264u32, description: "Portrait photography", flash_only: false },
+        AspectRatioSpec { ratio: "21:9", width: 1584u32, height: 672u32, description: "Cinematic (ultra-wide)", flash_only: false },
+        AspectRatioSpec { ratio: "4:5", width: 928u32, height: 1152u32, description: "Instagram portrait", flash_only: false },
+        AspectRatioSpec { ratio: "5:4", width: 1152u32, height: 928u32, description: "Medium format photography", flash_only: false },
+        AspectRatioSpec { ratio: "1:4", width: 512u32, height: 2048u32, description: "Ultra-tall (banners, skyscraper ads) [Flash only]", flash_only: true },
+        AspectRatioSpec { ratio: "4:1", width: 2048u32, height: 512u32, description: "Ultra-wide (billboard, panoramic strip) [Flash only]", flash_only: true },
+        AspectRatioSpec { ratio: "1:8", width: 384u32, height: 3072u32, description: "Extreme tall (phone wallpaper strip) [Flash only]", flash_only: true },
+        AspectRatioSpec { ratio: "8:1", width: 3072u32, height: 384u32, description: "Extreme wide (letterbox panoramic) [Flash only]", flash_only: true },
+    ]
+}
+
+pub fn find_model_spec(raw: str) -> Option<ModelSpec> {
+    let key = gemini_core.ascii_lower(raw.trim())
+    let canonical = if key == "lite" || key == "nano-banana-lite" {
+        "gemini-3.1-flash-lite-image"
+    } else if key == "2.1" || key == "nano-banana-2.1" {
+        "gemini-nano-banana-2.1"
+    } else if key == "flash" || key == "2" || key == "nano-banana-2" {
+        "gemini-3.1-flash-image"
+    } else if key == "pro" || key == "nano-banana-pro" {
+        "gemini-3-pro-image"
+    } else {
+        raw.trim()
+    }
+    let models = all_models()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].id == canonical {
+            return Option.Some(models[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn resolve_model(raw: str) -> str fails { gemini_core.GeminiError } {
+    match find_model_spec(raw) {
+        .Some(m) => m.id.clone(),
+        .None => fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Unsupported model: ${raw}. Supported models: gemini-3.1-flash-lite-image, gemini-nano-banana-2.1, gemini-3.1-flash-image, gemini-3-pro-image. Use 'gemini-nano-banana-tool list-models' to see all options.",
+        },
+    }
+}
+
+pub fn validate_batch_model(raw: str) -> str fails { gemini_core.GeminiError } {
+    match find_model_spec(raw) {
+        .Some(m) => {
+            if !m.batch_supported {
+                fail gemini_core.GeminiError {
+                    kind: .InvalidInput,
+                    message: "Model does not support the Batch API: ${raw}.",
+                }
+            }
+            m.id.clone()
+        }
+        .None => fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Model does not support the Batch API: ${raw}. Batch-supported models: gemini-nano-banana-2.1, gemini-3.1-flash-lite-image, gemini-3.1-flash-image, gemini-3-pro-image. Use 'gemini-nano-banana-tool list-models' to see all options.",
+        },
+    }
+}
+
+pub fn supported_resolutions_for(model: str) -> Vec<str> {
+    if model == "gemini-3.1-flash-lite-image" {
+        return ["1K"]
+    }
+    if model == "gemini-3.1-flash-image" {
+        return ["512", "1K", "2K", "4K"]
+    }
+    if model == "gemini-nano-banana-2.1" || model == "gemini-3-pro-image" {
+        return ["1K", "2K", "4K"]
+    }
+    []
+}
+
+pub fn validate_resolution(resolution: Option<str>, model: str) fails { gemini_core.GeminiError } {
+    let res = match resolution {
+        .None => return (),
+        .Some(r) => r,
+    }
+    let allowed = supported_resolutions_for(model)
+    if allowed.is_empty() {
+        fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Model '${model}' does not support the resolution parameter.",
+        }
+    }
+    let i: u64 = 0u64
+    while i < allowed.len() {
+        if allowed[i] == res { return () }
+        i = i + 1u64
+    }
+    let joined = join_strs(allowed, ", ")
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported resolution '${res}' for model '${model}'. Supported: ${joined}. Note: use uppercase K (e.g., 1K, 2K, 4K).",
+    }
+}
+
+pub fn find_aspect_ratio(ratio: str) -> Option<AspectRatioSpec> {
+    let ratios = all_aspect_ratios()
+    let i: u64 = 0u64
+    while i < ratios.len() {
+        if ratios[i].ratio == ratio { return Option.Some(ratios[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn validate_aspect_ratio(ratio: str, model: Option<str>) fails { gemini_core.GeminiError } {
+    let spec = match find_aspect_ratio(ratio) {
+        .Some(s) => s,
+        .None => fail gemini_core.GeminiError {
+            kind: .InvalidInput,
+            message: "Unsupported aspect ratio: ${ratio}. Supported ratios: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9, 4:5, 5:4, 1:4, 4:1, 1:8, 8:1. Use 'gemini-nano-banana-tool list-aspect-ratios' to see all options.",
+        },
+    }
+    if model is .Some(m) {
+        if find_model_spec(m) is .Some(ms) {
+            if spec.flash_only && !ms.supports_extended_ratios {
+                fail gemini_core.GeminiError {
+                    kind: .InvalidInput,
+                    message: "Aspect ratio '${ratio}' is not supported by model '${ms.id}'. Supported: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9, 4:5, 5:4",
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_thinking_level(level: Option<str>) -> Option<str> fails { gemini_core.GeminiError } {
+    let raw = match level {
+        .None => return .None,
+        .Some(v) => gemini_core.ascii_lower(v.trim()),
+    }
+    if raw == "minimal" { return .Some("MINIMAL") }
+    if raw == "high" { return .Some("HIGH") }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported thinking level '${raw}'. Choose 'minimal' or 'high'.",
+    }
+}
+
+pub fn max_reference_images(model: str) -> u64 {
+    match find_model_spec(model) {
+        .Some(m) => m.max_refs,
+        .None => MAX_REFERENCE_IMAGES,
+    }
+}
+
+pub fn format_resolution(aspect_ratio: str) -> str {
+    match find_aspect_ratio(aspect_ratio) {
+        .Some(s) => "${s.width}x${s.height}",
+        .None => "unknown",
+    }
+}
+
+pub fn cost_per_token(model: str) -> f64 {
+    if model == DEFAULT_PROMPTGEN_MODEL { return 0.0000003 }
+    match find_model_spec(model) {
+        .Some(m) => m.cost_per_token,
+        .None => 0.0,
+    }
+}
+
+pub fn resolution_tokens(model: str, resolution: str) -> u64 {
+    if model == "gemini-3-pro-image" {
+        if resolution == "4K" { return 2000u64 }
+        return 1120u64
+    }
+    if model == "gemini-3.1-flash-lite-image" {
+        return 1120u64
+    }
+    if resolution == "512" { return 747u64 }
+    if resolution == "2K" { return 1680u64 }
+    if resolution == "4K" { return 2520u64 }
+    1120u64
+}
+
+pub fn estimate_token_cost(model: str, token_count: u64) -> f64 {
+    if token_count == 0u64 { return 0.0 }
+    gemini_core.round4(token_count.to_f64() * cost_per_token(model))
+}
+
+pub fn estimate_batch_cost(model: str, request_count: u64, resolution: str) -> f64 {
+    let tokens = resolution_tokens(model, resolution)
+    let per_image = tokens.to_f64() * cost_per_token(model) * BATCH_COST_MULTIPLIER
+    gemini_core.round4(per_image * request_count.to_f64())
+}
+
+pub fn join_strs(items: [str], sep: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = s.len()
+    while out.len() + n < width { out.push(" ") }
+    out.push(s)
+    out
+}
+
+pub fn format_models_text() -> str {
+    let out = "Nano Banana Image Generation Models:\n\n"
+    let models = all_models()
+    let i: u64 = 0u64
+    while i < models.len() {
+        let m = models[i]
+        let def_tag = if m.id == DEFAULT_MODEL { " (default)" } else { "" }
+        let batch_tag = if m.batch_supported { "yes (50% cost)" } else { "no" }
+        out.push("  ${m.id}${def_tag}\n")
+        out.push("    ${m.description}\n")
+        out.push("    Pricing: ~$$${m.price_per_million_usd}/1M tokens  |  Resolutions: ${m.resolutions_label}  |  Batch API: ${batch_tag}\n\n")
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_models_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"default_model\":")
+    gemini_core.push_json_str(mut b, DEFAULT_MODEL)
+    b.push_str(",\"models\":[")
+    let models = all_models()
+    let i: u64 = 0u64
+    while i < models.len() {
+        if i > 0u64 { b.push_str(",") }
+        let m = models[i]
+        b.push_str("{\"id\":")
+        gemini_core.push_json_str(mut b, m.id)
+        b.push_str(",\"name\":")
+        gemini_core.push_json_str(mut b, m.short_name)
+        b.push_str(",\"default\":")
+        b.push_str(if m.id == DEFAULT_MODEL { "true" } else { "false" })
+        b.push_str(",\"description\":")
+        gemini_core.push_json_str(mut b, m.description)
+        b.push_str(",\"resolutions\":")
+        gemini_core.push_json_str(mut b, m.resolutions_label)
+        b.push_str(",\"price_per_million_tokens_usd\":${m.price_per_million_usd}")
+        b.push_str(",\"max_reference_images\":${m.max_refs}")
+        b.push_str(",\"batch_supported\":")
+        b.push_str(if m.batch_supported { "true" } else { "false" })
+        b.push_str(",\"supports_search\":")
+        b.push_str(if m.supports_search { "true" } else { "false" })
+        b.push_str(",\"supports_image_search\":")
+        b.push_str(if m.supports_image_search { "true" } else { "false" })
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}
+
+pub fn format_aspect_ratios_text(model_opt: Option<str>) -> str fails { gemini_core.GeminiError } {
+    let filter_ext: Option<ModelSpec> = match model_opt {
+        .Some(raw) => {
+            let m = match find_model_spec(raw) {
+                .Some(ms) => ms,
+                .None => fail gemini_core.GeminiError {
+                    kind: .InvalidInput,
+                    message: "Unknown model: ${raw}. Available: gemini-3.1-flash-lite-image, gemini-nano-banana-2.1, gemini-3.1-flash-image, gemini-3-pro-image",
+                },
+            }
+            Option.Some(m)
+        }
+        .None => Option.None,
+    }
+    let out = match filter_ext {
+        .Some(m) => "Aspect Ratios for ${m.id}:\n",
+        .None => "Available Aspect Ratios:\n",
+    }
+    let ratios = all_aspect_ratios()
+    let i: u64 = 0u64
+    while i < ratios.len() {
+        let r = ratios[i]
+        let allowed = match filter_ext {
+            .Some(m) => !r.flash_only || m.supports_extended_ratios,
+            .None => true,
+        }
+        if allowed {
+            let r_pad = pad_right(r.ratio, 6u64)
+            let h_pad = pad_left(std.text.show(r.height), 4u64)
+            out.push("  ${r_pad} (${r.width}x${h_pad}) - ${r.description}\n")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_aspect_ratios_json(model_opt: Option<str>) -> str fails { gemini_core.GeminiError } {
+    let filter_spec: Option<ModelSpec> = match model_opt {
+        .Some(raw) => match find_model_spec(raw) {
+            .Some(ms) => .Some(ms),
+            .None => fail gemini_core.GeminiError {
+                kind: .InvalidInput,
+                message: "Unknown model: ${raw}",
+            },
+        },
+        .None => .None,
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"aspect_ratios\":[")
+    let ratios = all_aspect_ratios()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ratios.len() {
+        let r = ratios[i]
+        let allowed = match filter_spec {
+            .Some(m) => !r.flash_only || m.supports_extended_ratios,
+            .None => true,
+        }
+        if allowed {
+            if count > 0u64 { b.push_str(",") }
+            b.push_str("{\"ratio\":")
+            gemini_core.push_json_str(mut b, r.ratio)
+            b.push_str(",\"width\":${r.width},\"height\":${r.height},\"description\":")
+            gemini_core.push_json_str(mut b, r.description)
+            b.push_str(",\"flash_only\":")
+            b.push_str(if r.flash_only { "true" } else { "false" })
+            b.push_str("}")
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}

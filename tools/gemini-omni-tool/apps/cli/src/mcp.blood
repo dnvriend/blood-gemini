@@ -1,0 +1,242 @@
+/// Native stdio MCP server for gemini-omni-tool with warm HTTP/TLS connection pooling.
+namespace gemini_omni_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpGenerateArgs {
+    prompt: str
+    images: Vec<str> = []
+    videos: Vec<str> = []
+    task: str = ""
+    aspect: str = ""
+    resolution: str = ""
+    out: str = "output.mp4"
+    model: str = gemini_omni_tool_core.DEFAULT_MODEL
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpEditExtendArgs {
+    prompt: str
+    previous: str = ""
+    video: str = ""
+    out: str = ""
+    model: str = gemini_omni_tool_core.DEFAULT_MODEL
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInteractionsGetArgs {
+    interaction_id: str
+    out: str = ""
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpFilesUploadArgs {
+    path: str
+    wait: bool = true
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpFilesGetArgs {
+    file_id: str
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPricingCostArgs {
+    seconds: f64 = 8.0
+    resolution: str = "720p"
+    images: u64 = 0u64
+    audio_seconds: f64 = 0.0
+    video_seconds: f64 = 0.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_GENERATE_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Text prompt describing the video."},"images":{"type":"array","items":{"type":"string"},"description":"Optional local image paths (max 10)."},"videos":{"type":"array","items":{"type":"string"},"description":"Optional local video paths or Files API URIs (max 3)."},"task":{"type":"string","enum":["text_to_video","image_to_video","reference_to_video","edit","extend"]},"aspect":{"type":"string","enum":["16:9","9:16"]},"resolution":{"type":"string","enum":["360p","720p","1080p","4k"]},"out":{"type":"string","description":"Output mp4 path (default output.mp4)."},"model":{"type":"string","description":"Model ID (default gemini-omni-1.2-flash)."},"dry_run":{"type":"boolean","description":"If true, return the exact API JSON payload without calling the API."}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_EDIT_EXTEND_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Editing or continuation instruction."},"previous":{"type":"string","description":"Previous interaction id (mutually exclusive with video)."},"video":{"type":"string","description":"Local video path or Files API URI (mutually exclusive with previous)."},"out":{"type":"string","description":"Output mp4 path."},"model":{"type":"string","description":"Model ID (default gemini-omni-1.2-flash)."},"dry_run":{"type":"boolean","description":"If true, return the exact API JSON payload without calling the API."}},"required":["prompt"],"additionalProperties":false}"#
+
+const MCP_INTERACTIONS_GET_SCHEMA: str = r#"{"type":"object","properties":{"interaction_id":{"type":"string","description":"Interaction id, e.g. v1_abc123."},"out":{"type":"string","description":"Optional output mp4 path to save the video."},"dry_run":{"type":"boolean"}},"required":["interaction_id"],"additionalProperties":false}"#
+
+const MCP_FILES_UPLOAD_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Local image or video file path."},"wait":{"type":"boolean","description":"Poll until ACTIVE (default true)."},"dry_run":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#
+
+const MCP_FILES_GET_SCHEMA: str = r#"{"type":"object","properties":{"file_id":{"type":"string","description":"Bare file id, files/<id>, or Files API URI."},"dry_run":{"type":"boolean"}},"required":["file_id"],"additionalProperties":false}"#
+
+const MCP_PRICING_COST_SCHEMA: str = r#"{"type":"object","properties":{"seconds":{"type":"number","minimum":0,"description":"Generated video duration in seconds (default 8)."},"resolution":{"type":"string","enum":["360p","720p","1080p","4k"]},"images":{"type":"integer","minimum":0},"audio_seconds":{"type":"number","minimum":0},"video_seconds":{"type":"number","minimum":0}},"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "omni_video_generate",
+                    "Generate a Gemini Omni video (with audio) from text/images/videos; supports dry_run.",
+                    mcp.Schema.parse(MCP_GENERATE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_video_edit",
+                    "Edit an existing Gemini Omni video via --previous interaction id or uploaded video; supports dry_run.",
+                    mcp.Schema.parse(MCP_EDIT_EXTEND_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_video_extend",
+                    "Extend a Gemini Omni video by 3-10s (40s cap) via --previous or uploaded video; supports dry_run.",
+                    mcp.Schema.parse(MCP_EDIT_EXTEND_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_interactions_get",
+                    "Inspect a Gemini Omni interaction status/JSON and optionally download its MP4 video.",
+                    mcp.Schema.parse(MCP_INTERACTIONS_GET_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_files_upload",
+                    "Upload local media to the Gemini Files API and optionally poll until ACTIVE.",
+                    mcp.Schema.parse(MCP_FILES_UPLOAD_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_files_get",
+                    "Fetch processing state and full JSON descriptor of a Gemini Files API asset.",
+                    mcp.Schema.parse(MCP_FILES_GET_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_pricing_cost",
+                    "Estimate USD cost of a Gemini Omni video generation offline (zero API calls).",
+                    mcp.Schema.parse(MCP_PRICING_COST_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "omni_pricing_rates",
+                    "Return the Gemini Omni token pricing rate card offline.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_omni_tool_core.APP_NAME.clone(),
+            gemini_omni_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini Omni server over a warm HTTP/TLS pool. Check omni_pricing_cost and dry_run before paid video renders; prefer 360p drafts and --previous stateful edits.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message, code: 1u8 }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message, code: 1u8 }
+    }
+}
+
+priv fn parse_opt_task(raw: str) -> Option<gemini_omni_tool_core.VideoTask> fails { CliError } {
+    if raw.is_empty() { return .None }
+    .Some(gemini_omni_tool_core.VideoTask.parse(raw) catch { e => fail CliError { message: e.message, code: 1u8 } })
+}
+
+priv fn parse_opt_aspect(raw: str) -> Option<gemini_omni_tool_core.AspectRatio> fails { CliError } {
+    if raw.is_empty() { return .None }
+    .Some(gemini_omni_tool_core.AspectRatio.parse(raw) catch { e => fail CliError { message: e.message, code: 1u8 } })
+}
+
+priv fn parse_opt_res(raw: str) -> Option<gemini_omni_tool_core.Resolution> fails { CliError } {
+    if raw.is_empty() { return .None }
+    .Some(gemini_omni_tool_core.Resolution.parse(raw) catch { e => fail CliError { message: e.message, code: 1u8 } })
+}
+
+priv fn handle_mcp_edit_extend(
+    move a: McpEditExtendArgs,
+    default_out: str,
+    default_task: gemini_omni_tool_core.VideoTask,
+) -> mcp.Tool.Result needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let prev: Option<str> = if a.previous.is_empty() { .None } else { .Some(a.previous) }
+    let vid: Option<str> = if a.video.is_empty() { .None } else { .Some(a.video) }
+    let out_p = if a.out.is_empty() { default_out.clone() } else { a.out }
+    let res = run_video_followup(VideoFollowupParams {
+        prompt: a.prompt,
+        previous: prev,
+        video: vid,
+        out: out_p,
+        model: a.model,
+        json_output: true,
+        dry_run: a.dry_run,
+    }, default_task)?
+    mcp.Tool.Result.text(res.stdout)
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        match call.name {
+            "omni_video_generate" => {
+                let a = call.decode<McpGenerateArgs>()?
+                let res = run_video_generate(VideoGenerateParams {
+                    prompt: a.prompt,
+                    images: a.images,
+                    videos: a.videos,
+                    task: parse_opt_task(a.task)?,
+                    aspect: parse_opt_aspect(a.aspect)?,
+                    resolution: parse_opt_res(a.resolution)?,
+                    out: a.out,
+                    model: a.model,
+                    json_output: true,
+                    dry_run: a.dry_run,
+                })?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "omni_video_edit" => {
+                let a = call.decode<McpEditExtendArgs>()?
+                handle_mcp_edit_extend(move a, "edited.mp4", .Edit)?
+            }
+            "omni_video_extend" => {
+                let a = call.decode<McpEditExtendArgs>()?
+                handle_mcp_edit_extend(move a, "extended.mp4", .Extend)?
+            }
+            "omni_interactions_get" => {
+                let a = call.decode<McpInteractionsGetArgs>()?
+                let out_opt: Option<str> = if a.out.is_empty() { .None } else { .Some(a.out) }
+                let res = run_interactions_get(a.interaction_id, out_opt, .None, true, a.dry_run, DEFAULT_POLL_MS)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "omni_files_upload" => {
+                let a = call.decode<McpFilesUploadArgs>()?
+                let res = run_files_upload(a.path, a.wait, .None, true, a.dry_run, DEFAULT_POLL_MS)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "omni_files_get" => {
+                let a = call.decode<McpFilesGetArgs>()?
+                let res = run_files_get(a.file_id, .None, true, a.dry_run)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "omni_pricing_cost" => {
+                let a = call.decode<McpPricingCostArgs>()?
+                if a.seconds < 0.0 || a.audio_seconds < 0.0 || a.video_seconds < 0.0 {
+                    fail CliError { message: "durations must be >= 0", code: 1u8 }
+                }
+                let r = gemini_omni_tool_core.Resolution.parse(a.resolution) catch { e => fail CliError { message: e.message, code: 1u8 } }
+                let est = gemini_omni_tool_core.compute_cost_estimate(a.seconds, r, a.images, a.audio_seconds, a.video_seconds)
+                mcp.Tool.Result.text(gemini_omni_tool_core.format_cost_json(est))
+            }
+            "omni_pricing_rates" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(gemini_omni_tool_core.format_rates_json())
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

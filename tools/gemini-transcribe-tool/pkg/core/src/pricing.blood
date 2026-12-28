@@ -1,0 +1,90 @@
+/// Cost estimation and reporting for Gemini 3.5 Transcribe usage.
+namespace gemini_transcribe_tool_core
+
+pub const AUDIO_INPUT_PRICE_PER_MTOK: f64 = 2.50
+pub const TEXT_OUTPUT_PRICE_PER_MTOK: f64 = 12.00
+pub const AUDIO_TOKENS_PER_SECOND: f64 = 25.0
+pub const CHARS_PER_TOKEN: f64 = 4.0
+
+@derive(Copy, Eq)
+pub struct Cost {
+    pub audio_tokens: u64
+    pub text_tokens: u64
+    pub audio_cost: f64
+    pub text_cost: f64
+    pub estimated: bool = true
+}
+
+pub fn Cost.total(c: Cost) -> f64 {
+    c.audio_cost + c.text_cost
+}
+
+pub fn Cost.format(c: Cost) -> str {
+    let source = if c.estimated { "estimated" } else { "reported" }
+    let a_tok = gemini_core.format_commas_u64(c.audio_tokens)
+    let t_tok = gemini_core.format_commas_u64(c.text_tokens)
+    let a_usd = gemini_core.format_fixed(c.audio_cost, 4u64)
+    let t_usd = gemini_core.format_fixed(c.text_cost, 4u64)
+    let tot_usd = gemini_core.format_fixed(c.total(), 4u64)
+    "cost (${source}): ${a_tok} audio tok ($$${a_usd}) + ${t_tok} text tok ($$${t_usd}) = $$${tot_usd}"
+}
+
+pub fn estimate_audio_tokens(duration_seconds: f64) -> u64 {
+    if duration_seconds <= 0.0 { return 0u64 }
+    (duration_seconds * AUDIO_TOKENS_PER_SECOND + 0.5).to_u64()
+}
+
+pub fn estimate_text_tokens(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let raw = (text.len().to_f64() / CHARS_PER_TOKEN + 0.5).to_u64()
+    if raw < 1u64 { 1u64 } else { raw }
+}
+
+pub fn cost_for(audio_tokens: u64, text_tokens: u64, estimated: bool) -> Cost {
+    let audio_cost = audio_tokens.to_f64() * AUDIO_INPUT_PRICE_PER_MTOK / 1_000_000.0
+    let text_cost = text_tokens.to_f64() * TEXT_OUTPUT_PRICE_PER_MTOK / 1_000_000.0
+    Cost {
+        audio_tokens: audio_tokens,
+        text_tokens: text_tokens,
+        audio_cost: audio_cost,
+        text_cost: text_cost,
+        estimated: estimated,
+    }
+}
+
+pub fn estimate_cost(duration_seconds: f64, text: str) -> Cost {
+    cost_for(estimate_audio_tokens(duration_seconds), estimate_text_tokens(text), true)
+}
+
+pub fn total_cost(costs: [Cost]) -> Cost {
+    let a_sum: u64 = 0u64
+    let t_sum: u64 = 0u64
+    let all_est = true
+    let i: u64 = 0u64
+    while i < costs.len() {
+        a_sum = a_sum + costs[i].audio_tokens
+        t_sum = t_sum + costs[i].text_tokens
+        if !costs[i].estimated { all_est = false }
+        i = i + 1u64
+    }
+    cost_for(a_sum, t_sum, if costs.is_empty() { true } else { all_est })
+}
+
+pub fn estimate_dry_run_cost(chunks: [Chunk]) -> Cost {
+    let costs: Vec<Cost> = []
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let a_tok = estimate_audio_tokens(chunks[i].duration())
+        costs.push(cost_for(a_tok, 0u64, true))
+        i = i + 1u64
+    }
+    total_cost(costs)
+}
+
+pub fn cost_to_json(c: Cost) -> str {
+    let est = if c.estimated { "true" } else { "false" }
+    let a_usd = gemini_core.format_fixed(c.audio_cost, 6u64)
+    let t_usd = gemini_core.format_fixed(c.text_cost, 6u64)
+    let tot_usd = gemini_core.format_fixed(c.total(), 6u64)
+    "{\"audio_tokens\":${c.audio_tokens},\"text_tokens\":${c.text_tokens},\"audio_cost_usd\":${a_usd},\"text_cost_usd\":${t_usd},\"total_cost_usd\":${tot_usd},\"estimated\":${est}}"
+}

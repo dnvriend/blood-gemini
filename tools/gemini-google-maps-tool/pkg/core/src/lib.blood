@@ -1,0 +1,250 @@
+/// Core domain types, model catalog, coordinate validation, and shell completion generators
+/// for Gemini Google Maps Grounding (pure, caps: []).
+namespace gemini_google_maps_tool_core
+
+pub const APP_NAME: str = "gemini-google-maps-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL_ALIAS: str = "flash-lite"
+pub const DEFAULT_MODEL: str = "gemini-3.5-flash-lite"
+
+pub struct MapsError {
+    pub message: str
+}
+
+impl std.Show for MapsError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LatLng {
+    pub latitude: f64
+    pub longitude: f64
+}
+
+pub struct GroundingChunk {
+    pub title: Option<str>
+    pub uri: Option<str>
+    pub place_id: Option<str>
+}
+
+pub struct GroundingSegment {
+    pub start_index: Option<i64>
+    pub end_index: Option<i64>
+    pub text: str
+}
+
+pub struct GroundingSupport {
+    pub segment: GroundingSegment
+    pub grounding_chunk_indices: Vec<i64>
+}
+
+pub struct GroundingMetadata {
+    pub grounding_chunks: Vec<GroundingChunk>
+    pub grounding_supports: Vec<GroundingSupport>
+    pub google_maps_widget_context_token: Option<str>
+}
+
+pub struct MapsQueryResult {
+    pub response_text: str
+    pub grounding_metadata: Option<GroundingMetadata>
+}
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub fn all_model_pairs() -> Vec<(str, str)> {
+    [
+        (DEFAULT_MODEL_ALIAS, DEFAULT_MODEL),
+        ("flash", "gemini-2.5-flash"),
+        ("flash-3.8", "gemini-3.8-flash"),
+        ("flash-lite-2.5", "gemini-2.5-flash-lite"),
+    ]
+}
+
+/// Resolve a model alias or full Gemini model ID (case-insensitive).
+pub fn resolve_model(raw: str) -> str fails { MapsError } {
+    let norm = gemini_core.ascii_lower(raw.trim())
+    let pairs = all_model_pairs()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full) = pairs[i]
+        if norm == alias || norm == full {
+            return full.clone()
+        }
+        i = i + 1u64
+    }
+    if norm.starts_with("gemini-") && norm.len() > 7u64 {
+        return norm
+    }
+    fail MapsError {
+        message: "Invalid model '${raw}'. Supported aliases: 'flash-lite' (gemini-3.5-flash-lite, default), 'flash' (gemini-2.5-flash), 'flash-3.8' (gemini-3.8-flash), or any full 'gemini-*' model ID.",
+    }
+}
+
+pub fn validate_lat_lon(lat: f64, lon: f64) -> LatLng fails { MapsError } {
+    if !std.f64.is_finite(lat) || lat < -90.0 || lat > 90.0 {
+        fail MapsError {
+            message: "Invalid latitude: ${lat}. Latitude must be between -90 and 90. Expected format: 'lat,lon' (e.g., 37.78193,-122.40476)",
+        }
+    }
+    if !std.f64.is_finite(lon) || lon < -180.0 || lon > 180.0 {
+        fail MapsError {
+            message: "Invalid longitude: ${lon}. Longitude must be between -180 and 180. Expected format: 'lat,lon' (e.g., 37.78193,-122.40476)",
+        }
+    }
+    LatLng { latitude: lat, longitude: lon }
+}
+
+/// Parse a "lat,lon" coordinate string (e.g. "37.78193,-122.40476") into validated coordinates.
+pub fn parse_lat_lon(lat_lon_str: str) -> LatLng fails { MapsError } {
+    let parts = lat_lon_str.split(",")
+    if parts.len() != 2u64 {
+        fail MapsError {
+            message: "Invalid lat-lon format: Expected format 'lat,lon' (e.g., 37.78193,-122.40476). Got: ${lat_lon_str}",
+        }
+    }
+    let lat_s = parts[0u64].trim()
+    let lon_s = parts[1u64].trim()
+    let lat = std.num.parse_f64(lat_s) catch {
+        _ => fail MapsError {
+            message: "Invalid lat-lon format: Could not parse coordinates as numbers. Expected format: 'lat,lon' (e.g., 37.78193,-122.40476). Got: ${lat_lon_str}",
+        }
+    }
+    let lon = std.num.parse_f64(lon_s) catch {
+        _ => fail MapsError {
+            message: "Invalid lat-lon format: Could not parse coordinates as numbers. Expected format: 'lat,lon' (e.g., 37.78193,-122.40476). Got: ${lat_lon_str}",
+        }
+    }
+    validate_lat_lon(lat, lon)?
+}
+
+pub fn format_models_list() -> str {
+    let pairs = all_model_pairs()
+    let lines: Vec<str> = ["Available Gemini Google Maps Grounding Models:", ""]
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full) = pairs[i]
+        let padded = alias.clone()
+        while padded.len() < 11u64 { padded.push(" ") }
+        let suffix = if alias == DEFAULT_MODEL_ALIAS { " (default)" } else { "" }
+        lines.push("  • ${padded} -> ${full}${suffix}")
+        i = i + 1u64
+    }
+    lines.push("")
+    lines.push("Use with: --model <alias> or --model <full-name>")
+    std.text.join(lines, "\n")
+}
+
+pub fn format_models_json() -> str {
+    let pairs = all_model_pairs()
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (alias, full) = pairs[i]
+        let is_def = if alias == DEFAULT_MODEL_ALIAS { "true" } else { "false" }
+        items.push("{\"alias\":${gemini_core.json_quote(alias)},\"model\":${gemini_core.json_quote(full)},\"default\":${is_def}}")
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("[${std.text.join(items, ",")}]")
+}
+
+pub fn completion_script(shell: str) -> str fails { MapsError } {
+    let norm = gemini_core.ascii_lower(shell.trim())
+    if norm == "bash" {
+        return r#"_gemini_google_maps_tool_completion() {
+    local cur prev words cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "query completion list-models guide mcp --version --help" -- "${cur}") )
+        return 0
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        query)
+            case "${prev}" in
+                --model|-m)
+                    COMPREPLY=( $(compgen -W "flash-lite flash flash-3.8 flash-lite-2.5 gemini-3.5-flash-lite gemini-2.5-flash gemini-3.8-flash" -- "${cur}") )
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=( $(compgen -W "json text markdown" -- "${cur}") )
+                    return 0
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "--lat-lon --model -m --verbose -v --stdin -s --text -t --enable-widget --api-key --json --format --dry-run --help" -- "${cur}") )
+            return 0
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+            return 0
+            ;;
+    esac
+}
+complete -o default -F _gemini_google_maps_tool_completion gemini-google-maps-tool"#
+    }
+    if norm == "zsh" {
+        return r#"#compdef gemini-google-maps-tool
+
+_gemini_google_maps_tool() {
+    local -a commands
+    commands=(
+        'query:Query Gemini with Google Maps grounding'
+        'completion:Generate shell completion script'
+        'list-models:List supported Google Maps grounding models'
+        'guide:Print 1-screen agent cheat sheet'
+        'mcp:Run native stdio MCP server'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        return
+    fi
+
+    case "$words[2]" in
+        query)
+            _arguments \
+                '--lat-lon[Location coordinates in lat,lon format]:lat_lon:' \
+                '*'{-v,--verbose}'[Increase verbosity and include grounding metadata]' \
+                '(-m --model)'{-m,--model}'[Model alias or ID]:model:(flash-lite flash flash-3.8 flash-lite-2.5)' \
+                '(-s --stdin)'{-s,--stdin}'[Read query from stdin]' \
+                '(-t --text)'{-t,--text}'[Output markdown text with sources instead of JSON]' \
+                '--enable-widget[Request Google Maps contextual widget token]' \
+                '--api-key[Override GEMINI_API_KEY]:key:' \
+                '--json[Emit structured JSON output and errors]' \
+                '--dry-run[Print generateContent request JSON without calling API]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        completion)
+            _values 'shell' bash zsh fish
+            ;;
+    esac
+}
+compdef _gemini_google_maps_tool gemini-google-maps-tool"#
+    }
+    if norm == "fish" {
+        return r#"complete -c gemini-google-maps-tool -f
+complete -c gemini-google-maps-tool -n '__fish_use_subcommand' -a 'query' -d 'Query Gemini with Google Maps grounding'
+complete -c gemini-google-maps-tool -n '__fish_use_subcommand' -a 'completion' -d 'Generate shell completion script'
+complete -c gemini-google-maps-tool -n '__fish_use_subcommand' -a 'list-models' -d 'List supported Google Maps grounding models'
+complete -c gemini-google-maps-tool -n '__fish_use_subcommand' -a 'guide' -d 'Print 1-screen agent cheat sheet'
+complete -c gemini-google-maps-tool -n '__fish_use_subcommand' -a 'mcp' -d 'Run native stdio MCP server'
+
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -l lat-lon -r -d 'Location coordinates (lat,lon)'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -s v -l verbose -d 'Enable verbose logging and grounding metadata'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -s m -l model -r -a 'flash-lite flash flash-3.8 flash-lite-2.5' -d 'Model to use'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -s s -l stdin -d 'Read query from stdin'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -s t -l text -d 'Output markdown text instead of JSON'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -l enable-widget -d 'Request Google Maps widget context token'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -l api-key -r -d 'Override GEMINI_API_KEY'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -l json -d 'Emit JSON output and structured errors'
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from query' -l dry-run -d 'Print API payload without sending request'
+
+complete -c gemini-google-maps-tool -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell type'"#
+    }
+    fail MapsError { message: "Unsupported shell: '${shell}'. Choose one of: bash, zsh, fish" }
+}

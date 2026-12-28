@@ -1,0 +1,402 @@
+/// CLI commands for gemini-google-maps-tool: query, completion, list-models, guide.
+namespace gemini_google_maps_tool_cli
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        if args[i] == "--format=json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value", exit_code: 2u8 }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail CliError {
+            message: "No input provided via stdin. Use --help for usage examples.",
+            exit_code: 1u8,
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Failed to read from stdin" }
+        }
+        if n == 0u64 { break }
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "Stdin is not valid UTF-8" }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail CliError { message: "Empty input from stdin" }
+    }
+    trimmed
+}
+
+pub struct QueryFlags {
+    pub positionals: Vec<str> = []
+    pub lat_lon: Option<str> = .None
+    pub verbose: u64 = 0u64
+    pub model: str = gemini_google_maps_tool_core.DEFAULT_MODEL_ALIAS
+    pub use_stdin: bool = false
+    pub text_output: bool = false
+    pub enable_widget: bool = false
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+priv fn parse_short_cluster(cluster: str, mut f: QueryFlags) fails { CliError } {
+    let j: u64 = 1u64
+    while j < cluster.len() {
+        let b = cluster.byte(j)
+        if b == 118u8 {
+            // 'v'
+            f.verbose = f.verbose + 1u64
+        } else if b == 115u8 {
+            // 's'
+            f.use_stdin = true
+        } else if b == 116u8 {
+            // 't'
+            f.text_output = true
+        } else if b == 104u8 {
+            // 'h'
+            f.show_help = true
+        } else {
+            fail CliError { message: "Unknown option: ${cluster}", exit_code: 2u8 }
+        }
+        j = j + 1u64
+    }
+}
+
+priv fn apply_bool_flag(raw: str, mut f: QueryFlags) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--verbose" { f.verbose = f.verbose + 1u64; return true }
+    if raw == "--stdin" || raw == "-s" { f.use_stdin = true; return true }
+    if raw == "--text" || raw == "-t" { f.text_output = true; return true }
+    if raw == "--enable-widget" { f.enable_widget = true; return true }
+    if raw == "--json" { f.text_output = false; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    false
+}
+
+priv fn apply_value_flag(args: [str], mut i: u64, raw: str, mut f: QueryFlags) -> bool fails { CliError } {
+    let (flag, iv) = split_eq(raw)
+    if flag == "--lat-lon" {
+        f.lat_lon = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--model" || flag == "-m" {
+        f.model = take_val(args, mut i, flag, iv)?
+        return true
+    }
+    if flag == "--api-key" {
+        f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--format" {
+        let v = gemini_core.ascii_lower(take_val(args, mut i, flag, iv)?)
+        if v == "json" {
+            f.text_output = false
+        } else if v == "text" || v == "markdown" {
+            f.text_output = true
+        } else {
+            fail CliError { message: "Unsupported --format '${v}' (use json, text, or markdown)", exit_code: 2u8 }
+        }
+        return true
+    }
+    false
+}
+
+pub fn parse_query_flags(args: [str]) -> QueryFlags fails { CliError } {
+    let f = QueryFlags {}
+    let i: u64 = 0u64
+    let after_ddash = false
+    while i < args.len() {
+        let raw = args[i]
+        if after_ddash {
+            f.positionals.push(raw.clone())
+        } else if raw == "--" {
+            after_ddash = true
+        } else if apply_bool_flag(raw, mut f) {
+            ()
+        } else if apply_value_flag(args, mut i, raw, mut f)? {
+            ()
+        } else if raw.starts_with("--") {
+            fail CliError { message: "Unknown option: ${raw}", exit_code: 2u8 }
+        } else if raw.starts_with("-") && raw.len() > 1u64 {
+            parse_short_cluster(raw, mut f)?
+        } else {
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub struct MapsExecSpec {
+    pub query: str
+    pub lat_lon: Option<gemini_google_maps_tool_core.LatLng> = .None
+    pub model_raw: str = gemini_google_maps_tool_core.DEFAULT_MODEL_ALIAS
+    pub include_grounding: bool = false
+    pub enable_widget: bool = false
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+    pub verbose: u64 = 0u64
+}
+
+pub fn execute_maps_query(spec: MapsExecSpec) -> (gemini_google_maps_tool_core.MapsQueryResult, str, Vec<str>) needs { http.Client, std.sys.Env } fails { CliError } {
+    let logs: Vec<str> = []
+    if spec.verbose >= 1u64 { logs.push("[INFO] Starting Maps query command") }
+    if spec.lat_lon is .Some(loc) {
+        if spec.verbose >= 1u64 {
+            logs.push("[INFO] Using location: ${loc.latitude}, ${loc.longitude}")
+        }
+    } else if spec.verbose >= 2u64 {
+        logs.push("[DEBUG] No location context provided")
+    }
+    let model_name = gemini_google_maps_tool_core.resolve_model(spec.model_raw) catch {
+        e => fail CliError { message: e.message, exit_code: 1u8 }
+    }
+    if spec.verbose >= 1u64 { logs.push("[INFO] Using model: ${model_name}") }
+
+    let payload = gemini_google_maps_tool_core.build_maps_payload(gemini_google_maps_tool_core.MapsRequest {
+        query: spec.query.clone(),
+        lat_lon: spec.lat_lon,
+        enable_widget: spec.enable_widget,
+    }) catch {
+        e => fail CliError { message: e.message, exit_code: 1u8 }
+    }
+    if spec.verbose >= 3u64 {
+        logs.push("[TRACE] POST ${gemini_core.BASE_URL_V1BETA}/models/${model_name}:generateContent")
+        logs.push("[TRACE] Request payload: ${payload}")
+    }
+    if spec.dry_run {
+        return (
+            gemini_google_maps_tool_core.MapsQueryResult { response_text: "", grounding_metadata: .None },
+            gemini_core.dump_json_pretty(payload),
+            logs,
+        )
+    }
+
+    let key = gemini_client.resolve_api_key(spec.api_key, false) catch {
+        e => fail CliError { message: e.message, exit_code: 1u8 }
+    }
+    if spec.verbose >= 1u64 { logs.push("[INFO] Querying with Google Maps grounding...") }
+    let resp = gemini_client.generate_content(
+        gemini_client.GeminiConfig.default(),
+        key,
+        model_name,
+        payload,
+    ) catch {
+        e => fail CliError {
+            message: "Unexpected error during query: ${e.message}\nSuggestions:\n  - Wait a few seconds and try again\n  - Check your internet connection\n  - Verify your API key is valid\n  - Try a different query",
+            exit_code: 1u8,
+        }
+    }
+    if spec.verbose >= 2u64 { logs.push("[DEBUG] Received response from Gemini API") }
+
+    let result = gemini_google_maps_tool_core.extract_maps_result(resp, spec.include_grounding) catch {
+        e => fail CliError { message: e.message, exit_code: 1u8 }
+    }
+    if spec.verbose >= 2u64 {
+        if result.grounding_metadata is .Some(m) {
+            logs.push("[DEBUG] Found ${m.grounding_chunks.len()} grounding chunks (sources)")
+        } else if spec.include_grounding {
+            logs.push("[DEBUG] No grounding metadata found in response")
+        }
+    }
+    if spec.verbose >= 1u64 { logs.push("[INFO] Query completed successfully") }
+    (result, payload, logs)
+}
+
+pub fn cmd_query(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    let f = parse_query_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: query_help_text() } }
+    if f.positionals.len() > 1u64 {
+        fail CliError {
+            message: "Unexpected extra arguments. Quote your query string, e.g.: gemini-google-maps-tool query \"Best coffee shops in Amsterdam\"",
+            exit_code: 2u8,
+        }
+    }
+    let query_input = if f.use_stdin {
+        if !f.positionals.is_empty() {
+            fail CliError {
+                message: "Cannot specify both QUERY_TEXT and --stdin. Use either positional argument OR --stdin, not both.",
+                exit_code: 2u8,
+            }
+        }
+        read_all_stdin()?
+    } else if !f.positionals.is_empty() {
+        f.positionals[0u64].clone()
+    } else {
+        fail CliError {
+            message: "Missing query. Provide QUERY_TEXT as argument or use --stdin.\nExamples:\n  gemini-google-maps-tool query 'Best coffee shops near me'\n  echo 'query' | gemini-google-maps-tool query --stdin",
+            exit_code: 2u8,
+        }
+    }
+
+    let lat_lon_parsed: Option<gemini_google_maps_tool_core.LatLng> = match f.lat_lon {
+        .Some(raw_ll) => {
+            let ll = gemini_google_maps_tool_core.parse_lat_lon(raw_ll) catch {
+                e => fail CliError { message: e.message, exit_code: 1u8 }
+            }
+            Option.Some(ll)
+        }
+        .None => Option.None,
+    }
+
+    let include_grounding = f.verbose >= 1u64 || f.text_output
+    let (result, pretty_payload, logs) = execute_maps_query(MapsExecSpec {
+        query: query_input,
+        lat_lon: lat_lon_parsed,
+        model_raw: f.model,
+        include_grounding: include_grounding,
+        enable_widget: f.enable_widget,
+        api_key: f.api_key,
+        dry_run: f.dry_run,
+        verbose: f.verbose,
+    })?
+
+    let stderr_out = std.text.join(logs, "\n")
+    if f.dry_run {
+        return CmdOutcome { stdout: pretty_payload, stderr: stderr_out }
+    }
+    let stdout_out = if f.text_output {
+        gemini_google_maps_tool_core.format_result_markdown(result)
+    } else {
+        gemini_google_maps_tool_core.format_result_json(result, f.verbose >= 1u64)
+    }
+    CmdOutcome { stdout: stdout_out, stderr: stderr_out }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    if args.len() > 1u64 {
+        fail CliError { message: "completion takes a single argument: bash, zsh, or fish", exit_code: 2u8 }
+    }
+    let script = gemini_google_maps_tool_core.completion_script(args[0u64]) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    CmdOutcome { stdout: script }
+}
+
+pub fn cmd_list_models(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_google_maps_tool_core.format_models_json() }
+    }
+    CmdOutcome { stdout: gemini_google_maps_tool_core.format_models_list() }
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-google-maps-tool — Native Blood CLI & MCP server for Gemini Google Maps Grounding
+
+Usage:
+  gemini-google-maps-tool [OPTIONS] COMMAND [ARGS]...
+
+Commands:
+  query        Query Gemini with Google Maps grounding for location-aware information
+  completion   Generate shell completion script (bash, zsh, fish)
+  list-models  List supported Gemini Google Maps grounding models
+  guide        Print 1-screen agent cheat sheet
+  mcp          Run native stdio MCP server with warm HTTP/TLS pool
+
+Options:
+  --version    Show version and exit
+  --help       Show this help message and exit
+
+Examples:
+  gemini-google-maps-tool query "Best coffee shops in Amsterdam"
+  gemini-google-maps-tool query "Italian restaurants nearby" --lat-lon "52.37,4.89" -v
+  gemini-google-maps-tool query "Best museums in Paris" --text
+  eval "$(gemini-google-maps-tool completion zsh)"
+"""
+}
+
+pub fn query_help_text() -> str {
+    """
+Usage: gemini-google-maps-tool query [QUERY_TEXT] [OPTIONS]
+
+Arguments:
+  QUERY_TEXT              The query to send to Gemini (required unless --stdin is used)
+
+Options:
+  --lat-lon LAT,LON       Location coordinates in format lat,lon (e.g., 37.78193,-122.40476)
+  -v, --verbose           Verbose logs to stderr + grounding_metadata in JSON (-v INFO, -vv DEBUG, -vvv TRACE)
+  -m, --model MODEL       Model: flash-lite (gemini-3.5-flash-lite, default), flash (gemini-2.5-flash), flash-3.8, or gemini-* ID
+  -s, --stdin             Read query from stdin instead of argument
+  -t, --text              Output markdown text with ## Sources instead of JSON
+  --enable-widget         Request googleMapsWidgetContextToken for contextual Places widget
+  --api-key KEY           Override GEMINI_API_KEY / GOOGLE_API_KEY
+  --json                  Emit JSON output and structured JSON errors
+  --dry-run               Print generateContent request JSON without calling the API
+  -h, --help              Show this help message and exit
+"""
+}
+
+pub fn completion_help_text() -> str {
+    """
+Usage: gemini-google-maps-tool completion <bash|zsh|fish>
+
+Examples:
+  eval "$(gemini-google-maps-tool completion bash)"
+  eval "$(gemini-google-maps-tool completion zsh)"
+  gemini-google-maps-tool completion fish > ~/.config/fish/completions/gemini-google-maps-tool.fish
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-google-maps-tool — Agent Cheat Sheet
+===========================================
+Auth      : GEMINI_API_KEY (preferred) or GOOGLE_API_KEY env var, or --api-key
+Endpoint  : POST /v1beta/models/<model>:generateContent with googleMaps tool
+Models    : flash-lite (gemini-3.5-flash-lite, default), flash (gemini-2.5-flash),
+            flash-3.8 (gemini-3.8-flash), or any full gemini-* model ID
+Location  : --lat-lon "LAT,LON" (lat in [-90, 90], lon in [-180, 180])
+Output    : JSON by default ({"response_text": ...}); add -v for grounding_metadata
+            (grounding_chunks, grounding_supports, google_maps_widget_context_token);
+            add --text/-t for Markdown with numbered ## Sources links;
+            add --dry-run to inspect the generateContent payload offline
+Exit codes: 0 = success, 1 = runtime/validation/API error, 2 = CLI usage error
+MCP       : Run 'gemini-google-maps-tool mcp' for warm-TLS stdio tools
+            (maps_query, maps_parse_lat_lon, maps_list_models)
+"""
+}

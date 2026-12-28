@@ -1,0 +1,301 @@
+/// AI-agent-first CLI help texts and 1-screen guide for gemini-omni-tool.
+namespace gemini_omni_tool_cli
+
+pub fn root_help_text() -> str {
+    """
+gemini-omni-tool — Native Blood CLI & MCP server for Gemini Omni video generation
+
+Usage:
+  gemini-omni-tool [GLOBAL OPTIONS] <command> [subcommand] [options]
+
+Global Options:
+  -v, --verbose       Enable verbose logging (-v, -vv, -vvv)
+  --version           Show version and exit
+  --telemetry         Accepted for compatibility (no-op in native binary)
+  -h, --help          Show this help message
+
+Commands:
+  video               Generate, edit and extend videos (generate / edit / extend)
+  interactions        Inspect Interactions API interactions (get)
+  files               Upload media and inspect Files API state (upload / get)
+  pricing             Estimate Gemini Omni costs offline (cost / rates)
+  completion          Generate shell completion scripts (generate)
+  guide               Print 1-screen agent cheat sheet
+  mcp                 Run native stdio MCP server with warm HTTP/TLS pool
+
+Workflow (draft cheap, finalize expensive):
+  1. gemini-omni-tool pricing cost --seconds 10
+  2. gemini-omni-tool video generate "A marble rolling on a track" --aspect 9:16 --resolution 360p --out draft.mp4
+  3. gemini-omni-tool video extend "Camera pans up" --previous <ID> --out extended.mp4
+  4. gemini-omni-tool video generate "A marble rolling on a track" --resolution 4k --out final.mp4
+
+Costs: 360p $0.034/s · 720p $0.101/s (~$1 per 10s) · 1080p $0.152/s · 4k $0.304/s.
+Auth: GEMINI_API_KEY env var or --api-key. Run `gemini-omni-tool guide` for full cheat sheet.
+"""
+}
+
+pub fn video_help_text() -> str {
+    """
+Generate, edit and extend videos with Gemini Omni.
+
+Usage:
+  gemini-omni-tool video <subcommand> [options]
+
+Subcommands:
+  generate    Generate a video from a text prompt (and optional images/videos)
+  edit        Edit a generated video (--previous ID) or an uploaded file (--video FILE)
+  extend      Append a 3-10s continuation (40s total cap)
+
+Examples:
+  gemini-omni-tool video generate "A marble rolling on a track" --aspect 9:16 --resolution 360p --out draft.mp4
+  gemini-omni-tool video edit "Make the violin invisible. Keep everything else the same." --previous v1_abc123 --out edited.mp4
+  gemini-omni-tool video extend "Camera pans across the mountains" --previous v1_abc123 --out extended.mp4
+"""
+}
+
+pub fn video_generate_help_text() -> str {
+    """
+Usage: gemini-omni-tool video generate PROMPT [OPTIONS]
+
+Generate a video from a prompt (text-to-video or image-to-video).
+Videos at 1080p/4k automatically use uri delivery and are polled until ACTIVE.
+
+Options:
+  -i, --image PATH        Reference image(s) / first+last frame(s). Repeatable, max 10.
+  --video PATH            Input video(s) for editing or reference. Repeatable, max 3.
+  --task TASK             text_to_video | image_to_video | reference_to_video | edit | extend
+  --aspect RATIO          16:9 (default) | 9:16
+  --resolution RES        360p | 720p (default) | 1080p | 4k
+  -o, --out PATH          Output mp4 path (default: output.mp4)
+  -m, --model ID          Gemini Omni model ID (default: gemini-omni-1.2-flash)
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --json                  Also print raw interaction response JSON
+  --dry-run               Print the exact POST /v1beta/interactions JSON payload without calling API
+
+Examples:
+  gemini-omni-tool video generate "A marble rolling fast" --aspect 9:16 --resolution 360p --out marble.mp4
+  gemini-omni-tool video generate "Turn this drawing into footage" --image drawing.png --out fish.mp4
+  gemini-omni-tool video generate "Drone shot at sunrise" --resolution 4k --out hires.mp4
+  gemini-omni-tool video generate "A marble rolling fast" --resolution 360p --dry-run
+"""
+}
+
+pub fn video_edit_help_text() -> str {
+    """
+Usage: gemini-omni-tool video edit PROMPT (--previous ID | --video FILE) [OPTIONS]
+
+Edit a generated video (stateful via --previous) or a local video file (--video).
+Regional note: editing an uploaded video is not available in EEA/CH/UK; use --previous.
+
+Options:
+  --previous ID           Interaction id of a previously generated video to edit
+  -v, --video PATH        Local video file to edit (uploaded via Files API)
+  -o, --out PATH          Output mp4 path (default: edited.mp4)
+  -m, --model ID          Gemini Omni model ID (default: gemini-omni-1.2-flash)
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --json                  Also print raw interaction response JSON
+  --dry-run               Print the exact JSON payload without calling API
+
+Examples:
+  gemini-omni-tool video edit "Make the violin invisible. Keep everything else the same." --previous v1_abc123 --out edited.mp4
+  gemini-omni-tool video edit "Change lighting to dramatic" --video clip.mp4 --out dramatic.mp4
+"""
+}
+
+pub fn video_extend_help_text() -> str {
+    """
+Usage: gemini-omni-tool video extend PROMPT (--previous ID | --video FILE) [OPTIONS]
+
+Extend a video by 3-10 seconds at the tail (40s total cap). Only appended seconds are billed.
+
+Options:
+  --previous ID           Interaction id of a previously generated video to continue
+  -v, --video PATH        Local video file (max 10s) to extend
+  -o, --out PATH          Output mp4 path (default: extended.mp4)
+  -m, --model ID          Gemini Omni model ID (default: gemini-omni-1.2-flash)
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --json                  Also print raw interaction response JSON
+  --dry-run               Print the exact JSON payload without calling API
+
+Examples:
+  gemini-omni-tool video extend "Camera pans across the mountains" --previous v1_abc123 --out extended.mp4
+  gemini-omni-tool video extend "Continue the scene." --video clip.mp4 --out next.mp4
+"""
+}
+
+pub fn interactions_help_text() -> str {
+    """
+Inspect Interactions API interactions.
+
+Usage:
+  gemini-omni-tool interactions <subcommand> [options]
+
+Subcommands:
+  get         Fetch an interaction status; optionally dump --json or save --out MP4
+
+Examples:
+  gemini-omni-tool interactions get v1_abc123
+  gemini-omni-tool interactions get v1_abc123 --json
+  gemini-omni-tool interactions get v1_abc123 --out recovered.mp4
+"""
+}
+
+pub fn interactions_get_help_text() -> str {
+    """
+Usage: gemini-omni-tool interactions get INTERACTION_ID [OPTIONS]
+
+Fetch an interaction and show its status; optionally save its video.
+
+Options:
+  --json                  Print the full interaction JSON instead of a summary
+  -o, --out PATH          Also save the interaction's video to this mp4 path
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --dry-run               Print request target JSON without calling API
+
+Examples:
+  gemini-omni-tool interactions get v1_abc123
+  gemini-omni-tool interactions get v1_abc123 --json
+  gemini-omni-tool interactions get v1_abc123 --out recovered.mp4
+"""
+}
+
+pub fn files_help_text() -> str {
+    """
+Upload media and inspect Files API state.
+
+Usage:
+  gemini-omni-tool files <subcommand> [options]
+
+Subcommands:
+  upload      Upload a local file via Files API and poll until ACTIVE
+  get         Show processing state and metadata of an uploaded file
+
+Examples:
+  gemini-omni-tool files upload clip.mp4
+  gemini-omni-tool files upload drawing.png --no-wait
+  gemini-omni-tool files get abc-123 --json
+"""
+}
+
+pub fn files_upload_help_text() -> str {
+    """
+Usage: gemini-omni-tool files upload PATH [OPTIONS]
+
+Upload a file via the resumable Files API and print its uri.
+
+Options:
+  --wait / --no-wait      Poll until file is ACTIVE before returning (default: --wait)
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --json                  Emit structured JSON output
+  --dry-run               Print upload plan JSON without calling API
+
+Examples:
+  gemini-omni-tool files upload clip.mp4
+  gemini-omni-tool files upload drawing.png --no-wait
+"""
+}
+
+pub fn files_get_help_text() -> str {
+    """
+Usage: gemini-omni-tool files get FILE_ID [OPTIONS]
+
+Show the processing state (PROCESSING | ACTIVE | FAILED) and metadata of an uploaded file.
+
+Options:
+  --json                  Print the full file descriptor JSON
+  --api-key KEY           Gemini API key (defaults to GEMINI_API_KEY)
+  --dry-run               Print request target JSON without calling API
+
+Examples:
+  gemini-omni-tool files get abc-123
+  gemini-omni-tool files get files/abc-123 --json
+"""
+}
+
+pub fn pricing_help_text() -> str {
+    """
+Estimate Gemini Omni costs (offline, no API call).
+
+Usage:
+  gemini-omni-tool pricing <subcommand> [options]
+
+Subcommands:
+  cost        Estimate USD cost of a generation from token rates
+  rates       Show token rates, prices and per-second cost table
+
+Examples:
+  gemini-omni-tool pricing cost --seconds 10 --resolution 360p
+  gemini-omni-tool pricing cost --seconds 8 --resolution 720p --images 1
+  gemini-omni-tool pricing rates
+"""
+}
+
+pub fn pricing_cost_help_text() -> str {
+    """
+Usage: gemini-omni-tool pricing cost [OPTIONS]
+
+Estimate the USD cost of a generation from token rates (offline).
+
+Options:
+  -s, --seconds FLOAT     Seconds of generated video (default: 8)
+  -r, --resolution RES    Output resolution: 360p | 720p | 1080p | 4k (default: 720p)
+  --images INT            Number of input images (default: 0)
+  --audio-seconds FLOAT   Seconds of input audio (default: 0)
+  --video-seconds FLOAT   Seconds of input video (default: 0)
+  --json                  Print structured JSON estimate
+
+Examples:
+  gemini-omni-tool pricing cost --seconds 10
+  gemini-omni-tool pricing cost --seconds 10 --resolution 360p
+  gemini-omni-tool pricing cost --seconds 10 --images 1 --video-seconds 5
+"""
+}
+
+pub fn pricing_rates_help_text() -> str {
+    """
+Usage: gemini-omni-tool pricing rates [OPTIONS]
+
+Show the token rates, prices and per-second cost table (offline).
+
+Options:
+  --json                  Print structured JSON rate card
+
+Examples:
+  gemini-omni-tool pricing rates
+  gemini-omni-tool pricing rates --json
+"""
+}
+
+pub fn completion_help_text() -> str {
+    """
+Generate shell completion scripts.
+
+Usage:
+  gemini-omni-tool completion generate <bash|zsh|fish|powershell|pwsh>
+
+Examples:
+  eval "$(gemini-omni-tool completion generate zsh)"
+  eval "$(gemini-omni-tool completion generate bash)"
+  gemini-omni-tool completion generate fish > ~/.config/fish/completions/gemini-omni-tool.fish
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-omni-tool — Agent Cheat Sheet
+====================================
+Auth     : GEMINI_API_KEY env var (or GOOGLE_API_KEY), or --api-key
+Model    : gemini-omni-1.2-flash (default) on /v1beta/interactions
+Pricing  : 360p $0.0338/s | 720p $0.1014/s | 1080p $0.1520/s | 4k $0.3041/s
+Delivery : 1080p/4k auto-selects uri delivery -> polls Files API until ACTIVE -> downloads MP4
+Workflow : 1) pricing cost (free)  2) --dry-run (free)  3) 360p draft  4) --previous edit/extend  5) 4k final
+Limits   : max 10 images, max 3 videos, max 10s input clip, 40s total extended cap
+Regional : --video edit/extend blocked in EEA/CH/UK; use --previous stateful interactions instead
+Exit     : 0 = ok, 1 = API/domain/validation error, 2 = unknown command or CLI usage error
+Commands : video (generate|edit|extend), interactions (get), files (upload|get),
+           pricing (cost|rates), completion (generate), guide, mcp
+MCP      : Run `gemini-omni-tool mcp` for stdio tools (omni_video_generate, omni_video_edit,
+           omni_video_extend, omni_interactions_get, omni_files_upload, omni_files_get,
+           omni_pricing_cost, omni_pricing_rates) over a warm HTTP/TLS pool.
+"""
+}

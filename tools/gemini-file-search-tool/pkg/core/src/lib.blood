@@ -1,0 +1,211 @@
+/// Pure core types, model aliases, pricing, cost estimation, and store normalization
+/// for Gemini Managed File Search RAG. Zero I/O, zero `unsafe` (`caps: []`).
+namespace gemini_file_search_tool_core
+
+pub const APP_NAME: str = "gemini-file-search-tool"
+pub const APP_VERSION: str = "1.0.0"
+pub const DEFAULT_MODEL: str = "gemini-3.8-flash"
+pub const DEFAULT_MAX_TOKENS: u64 = 200u64
+pub const DEFAULT_MAX_OVERLAP: u64 = 20u64
+pub const MAX_UPLOAD_BYTES: u64 = 52_428_800u64
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub struct FsError {
+    pub message: str
+}
+
+impl std.Show for FsError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub fn resolve_model(name: str) -> str {
+    let lower = gemini_core.ascii_lower(name.trim())
+    if lower == "flash" { return "gemini-2.5-flash" }
+    if lower == "pro" { return "gemini-2.5-pro" }
+    if lower == "3-flash" { return "gemini-3-flash-preview" }
+    if lower == "3-pro" { return "gemini-3.1-pro-preview" }
+    if lower == "3.8-flash" { return "gemini-3.8-flash" }
+    name.trim()
+}
+
+pub fn is_gemini3_model(model: str) -> bool {
+    gemini_core.ascii_lower(model).starts_with("gemini-3")
+}
+
+pub fn validate_thinking_level(raw: str) -> str fails { FsError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "minimal" { return "MINIMAL" }
+    if lower == "low" { return "LOW" }
+    if lower == "medium" { return "MEDIUM" }
+    if lower == "high" { return "HIGH" }
+    fail FsError { message: "Invalid thinking level '${raw}'. Must be one of: minimal, low, medium, high" }
+}
+
+/// Format a non-negative floating point value with up to 8 decimals and no scientific notation.
+pub fn format_decimal_8(value: f64) -> str {
+    let raw = gemini_core.format_fixed(value, 8u64)
+    let dot = raw.find(".") catch { std.NotFound { .. } => return raw }
+    let end = raw.len()
+    while end > dot + 1u64 && raw.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    if end == dot + 1u64 {
+        return raw[0u64..dot].clone()
+    }
+    raw[0u64..end].clone()
+}
+
+/// Format a byte size into human-readable string matching Python CLI (GB / MB / KB / bytes).
+pub fn format_size_human(bytes: u64) -> str {
+    let gb: u64 = 1024u64 * 1024u64 * 1024u64
+    let mb: u64 = 1024u64 * 1024u64
+    let kb: u64 = 1024u64
+    if bytes >= gb {
+        let v = bytes.to_f64() / gb.to_f64()
+        return "${gemini_core.format_fixed(v, 2u64)} GB"
+    }
+    if bytes >= mb {
+        let v = bytes.to_f64() / mb.to_f64()
+        return "${gemini_core.format_fixed(v, 2u64)} MB"
+    }
+    if bytes >= kb {
+        let v = bytes.to_f64() / kb.to_f64()
+        return "${gemini_core.format_fixed(v, 2u64)} KB"
+    }
+    "${bytes} bytes"
+}
+
+@derive(Copy, Eq)
+pub struct UsageMetadata {
+    pub prompt_tokens: u64 = 0u64
+    pub candidates_tokens: u64 = 0u64
+    pub total_tokens: u64 = 0u64
+    pub present: bool = false
+}
+
+pub struct CostEstimate {
+    pub input_cost_usd: f64
+    pub output_cost_usd: f64
+    pub total_cost_usd: f64
+    pub model: str
+}
+
+priv fn model_pricing(model: str) -> (str, f64, f64) fails { FsError } {
+    if model == "gemini-2.5-flash" || model.starts_with("gemini-2.5-flash") {
+        return ("gemini-2.5-flash", 0.075, 0.30)
+    }
+    if model == "gemini-2.5-pro" || model.starts_with("gemini-2.5-pro") {
+        return ("gemini-2.5-pro", 1.25, 5.00)
+    }
+    if model == "gemini-3-flash-preview" || model.starts_with("gemini-3-flash-preview") {
+        return ("gemini-3-flash-preview", 0.50, 3.00)
+    }
+    if model == "gemini-3-pro-preview" || model.starts_with("gemini-3-pro-preview") {
+        return ("gemini-3-pro-preview", 2.00, 12.00)
+    }
+    if model == "gemini-3.1-pro-preview" || model.starts_with("gemini-3.1-pro-preview") {
+        return ("gemini-3.1-pro-preview", 2.00, 12.00)
+    }
+    if model == "gemini-3.8-flash" || model.starts_with("gemini-3.8-flash") {
+        return ("gemini-3.8-flash", 0.50, 3.00)
+    }
+    fail FsError {
+        message: "Unknown model '${model}'. Supported models: gemini-2.5-flash, gemini-2.5-pro, gemini-3-flash-preview, gemini-3-pro-preview, gemini-3.1-pro-preview, gemini-3.8-flash",
+    }
+}
+
+pub fn estimate_cost(usage: UsageMetadata, model: str) -> Option<CostEstimate> fails { FsError } {
+    if !usage.present {
+        return .None
+    }
+    let (model_key, in_rate, out_rate) = model_pricing(model)?
+    let in_cost = (usage.prompt_tokens.to_f64() / 1_000_000.0) * in_rate
+    let out_cost = (usage.candidates_tokens.to_f64() / 1_000_000.0) * out_rate
+    .Some(CostEstimate {
+        input_cost_usd: in_cost,
+        output_cost_usd: out_cost,
+        total_cost_usd: in_cost + out_cost,
+        model: model_key,
+    })
+}
+
+pub struct StoreInfo {
+    pub name: str
+    pub display_name: str
+    pub size_bytes: Option<u64> = .None
+    pub document_count: Option<u64> = .None
+}
+
+/// Returns true when store_name already has a resource slash (e.g. "fileSearchStores/xxx").
+pub fn is_full_store_name(store_name: str) -> bool {
+    store_name.starts_with("fileSearchStores/") || store_name.contains("/")
+}
+
+/// Resolve a short display name or base name against a fetched list of stores.
+pub fn resolve_store_from_list(store_name: str, stores: [StoreInfo]) -> str fails { FsError } {
+    if is_full_store_name(store_name) {
+        return store_name.clone()
+    }
+    let i: u64 = 0u64
+    while i < stores.len() {
+        let st = stores[i]
+        if st.display_name == store_name && !st.name.is_empty() {
+            return st.name.clone()
+        }
+        if st.name.starts_with("fileSearchStores/") {
+            let base = st.name[17u64..st.name.len()].clone()
+            let last_dash = rfind_byte(base, 45u8)
+            if last_dash > 0 {
+                let prefix = base[0u64..last_dash.to_u64()].clone()
+                if prefix == store_name {
+                    return st.name.clone()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if store_name.contains("-") {
+        return "fileSearchStores/${store_name}"
+    }
+    fail FsError {
+        message: "No store found with display_name or base name '${store_name}'. Use 'list-stores' to see available stores.",
+    }
+}
+
+pub fn rfind_byte(s: str, target: u8) -> i64 {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == target {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Convert store resource name to safe cache filename (slashes -> double underscores + .json).
+pub fn store_name_to_cache_filename(store_name: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < store_name.len() {
+        if store_name.byte(i) == 47u8 {
+            out.push("__")
+        } else {
+            out.push(store_name[i..(i + 1u64)])
+        }
+        i = i + 1u64
+    }
+    out.push(".json")
+    out
+}
+
+pub fn url_encode_query(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+    out
+}

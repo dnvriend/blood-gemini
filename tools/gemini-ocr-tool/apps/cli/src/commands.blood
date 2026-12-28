@@ -1,0 +1,647 @@
+/// CLI argument parsing, batch/single-file OCR execution, discovery, models, presets, completions, and guide.
+namespace gemini_ocr_tool_cli
+
+pub const OCR_TIMEOUT_MS: u64 = 180_000u64
+pub const DEFAULT_MAX_WORKERS: u64 = 8u64
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        if args[i] == "--format=json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn ocr_gemini_config() -> gemini_client.GeminiConfig {
+    gemini_client.GeminiConfig {
+        api_version: .V1Alpha,
+        timeout_ms: OCR_TIMEOUT_MS,
+        max_retries: 2u64,
+    }
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value", exit_code: 2u8 }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn count_short_verbose(raw: str) -> u64 {
+    if raw.len() < 2u64 || raw.byte(0u64) != 45u8 { return 0u64 }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        if raw.byte(i) != 118u8 { return 0u64 }
+        i = i + 1u64
+    }
+    raw.len() - 1u64
+}
+
+pub struct OcrFlags {
+    pub positionals: Vec<str> = []
+    pub verbose: u64 = 0u64
+    pub model: str = gemini_ocr_tool_core.MODEL_ID
+    pub max_workers: u64 = DEFAULT_MAX_WORKERS
+    pub api_key: Option<str> = .None
+    pub use_vertex: bool = false
+    pub project: Option<str> = .None
+    pub location: Option<str> = .None
+    pub media_resolution: str = ""
+    pub thinking_level: str = "low"
+    pub preset: str = "default"
+    pub prompt: Option<str> = .None
+    pub max_dim: u32 = 0u32
+    pub jpeg_quality: u32 = 85u32
+    pub output: Option<str> = .None
+    pub dry_run: bool = false
+    pub json_output: bool = false
+    pub show_help: bool = false
+    pub show_version: bool = false
+}
+
+priv fn try_bool_flag(mut f: OcrFlags, raw: str) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--version" || raw == "-V" { f.show_version = true; return true }
+    if raw == "--verbose" { f.verbose = f.verbose + 1u64; return true }
+    let v_count = count_short_verbose(raw)
+    if v_count > 0u64 { f.verbose = f.verbose + v_count; return true }
+    if raw == "--use-vertex" { f.use_vertex = true; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    if raw == "--json" { f.json_output = true; return true }
+    false
+}
+
+priv fn parse_u32_flag(val: str, flag: str, max_val: u64) -> u32 fails { CliError } {
+    let n = gemini_ocr_tool_core.parse_positive_u64(val, flag) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    if max_val > 0u64 && n > max_val {
+        fail CliError { message: "Invalid ${flag} '${val}': must be 1..${max_val}.", exit_code: 2u8 }
+    }
+    n.to_u32()
+}
+
+priv fn apply_value_flag(mut f: OcrFlags, flag: str, val: str) fails { CliError } {
+    match flag {
+        "--model" | "-m" => { f.model = val.clone() }
+        "--max-workers" => {
+            f.max_workers = gemini_ocr_tool_core.parse_positive_u64(val, "--max-workers") catch {
+                e => fail CliError { message: e.message, exit_code: 2u8 }
+            }
+        }
+        "--api-key" => { f.api_key = .Some(val.clone()) }
+        "--project" => { f.project = .Some(val.clone()) }
+        "--location" => { f.location = .Some(val.clone()) }
+        "--media-resolution" => { f.media_resolution = val.clone() }
+        "--thinking-level" => { f.thinking_level = val.clone() }
+        "--preset" => { f.preset = val.clone() }
+        "--prompt" => { f.prompt = .Some(val.clone()) }
+        "--max-dim" => { f.max_dim = parse_u32_flag(val, "--max-dim", 0u64)? }
+        "--jpeg-quality" => { f.jpeg_quality = parse_u32_flag(val, "--jpeg-quality", 100u64)? }
+        "--output" | "-o" => { f.output = .Some(val.clone()) }
+        "--format" => {
+            let v = gemini_core.ascii_lower(val)
+            if v == "json" {
+                f.json_output = true
+            } else if v != "markdown" && v != "text" {
+                fail CliError { message: "Invalid --format '${v}': use markdown, text, or json.", exit_code: 2u8 }
+            }
+        }
+        _ => fail CliError { message: "Unknown option: ${flag}", exit_code: 2u8 }
+    }
+}
+
+pub fn parse_ocr_flags(args: [str]) -> OcrFlags fails { CliError } {
+    let f = OcrFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if try_bool_flag(mut f, raw) {
+            i = i + 1u64
+            continue
+        }
+        if raw.starts_with("-") {
+            let (flag, inline_v) = split_eq(raw)
+            let val = take_val(args, mut i, flag, inline_v)?
+            apply_value_flag(mut f, flag, val)?
+        } else {
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+priv fn check_vertex_auth(flags: OcrFlags) needs { std.sys.Env } fails { CliError } {
+    let env_v = gemini_core.ascii_lower(std.sys.Env.var("GOOGLE_GENAI_USE_VERTEXAI") ?? "")
+    let wants_vertex = flags.use_vertex || env_v == "true" || env_v == "1" || env_v == "yes"
+    if !wants_vertex { return }
+    let proj = match flags.project {
+        .Some(p) => p.clone(),
+        .None => std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? "",
+    }
+    if proj.trim().is_empty() {
+        fail CliError {
+            message: "GOOGLE_CLOUD_PROJECT environment variable or --project is required for Vertex AI",
+            exit_code: 1u8,
+        }
+    }
+    let loc = match flags.location {
+        .Some(l) => l.clone(),
+        .None => std.sys.Env.var("GOOGLE_CLOUD_LOCATION") ?? "",
+    }
+    if loc.trim().is_empty() {
+        fail CliError {
+            message: "GOOGLE_CLOUD_LOCATION environment variable or --location is required for Vertex AI",
+            exit_code: 1u8,
+        }
+    }
+    fail CliError {
+        message: "Vertex AI OAuth (project=${proj}, location=${loc}) is not supported in the standalone native binary; set GEMINI_API_KEY (or --api-key) for Gemini Developer API v1alpha.",
+        exit_code: 1u8,
+    }
+}
+
+priv fn resolve_ocr_api_key(flags: OcrFlags) -> str needs { std.sys.Env } fails { CliError } {
+    check_vertex_auth(flags)?
+    gemini_client.resolve_api_key(flags.api_key, true) catch {
+        _ => fail CliError {
+            message: "API key is required. Set GEMINI_API_KEY or GOOGLE_API_KEY environment variable. Get your API key from https://aistudio.google.com/app/apikey",
+            exit_code: 1u8,
+        }
+    }
+}
+
+priv fn resolve_validated_opts(flags: OcrFlags) -> (str, str, str, str) fails { CliError } {
+    let model = gemini_ocr_tool_core.resolve_model(flags.model) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    let prompt = gemini_ocr_tool_core.resolve_prompt(flags.preset, flags.prompt) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    let media_res = gemini_ocr_tool_core.normalize_media_resolution(flags.media_resolution) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    let thinking = gemini_ocr_tool_core.normalize_thinking_level(flags.thinking_level) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    (model, prompt, media_res, thinking)
+}
+
+priv fn format_dry_run(
+    model: str,
+    files: [str],
+    output_file: str,
+    sample_mime: str,
+    sample_bytes: u64,
+    prompt: str,
+    media_res: str,
+    thinking: str,
+) -> str {
+    let sample_payload = gemini_ocr_tool_core.build_ocr_payload(gemini_ocr_tool_core.OcrRequestSpec {
+        mime_type: sample_mime.clone(),
+        data_base64: "<base64:${sample_bytes}-bytes>",
+        prompt: prompt.clone(),
+        thinking_level: thinking.clone(),
+        media_resolution: media_res.clone(),
+    })
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"dry_run\":true,\"api_version\":\"v1alpha\",\"endpoint\":")
+    gemini_core.push_json_str(mut out, "${gemini_core.BASE_URL_V1ALPHA}/models/${model}:generateContent")
+    out.push_str(",\"model\":")
+    gemini_core.push_json_str(mut out, model)
+    out.push_str(",\"output_file\":")
+    gemini_core.push_json_str(mut out, output_file)
+    out.push_str(",\"document_count\":${files.len()},\"documents\":[")
+    let i: u64 = 0u64
+    while i < files.len() {
+        if i > 0u64 { out.push_str(",") }
+        gemini_core.push_json_str(mut out, files[i])
+        i = i + 1u64
+    }
+    out.push_str("],\"sample_request\":")
+    out.push_str(sample_payload)
+    out.push_str("}")
+    gemini_core.dump_json_pretty(out.to_str() ?? "{}")
+}
+
+priv struct BatchCollector {
+    results: Vec<gemini_ocr_tool_core.DocSuccess> = []
+    failed: Vec<gemini_ocr_tool_core.DocFailure> = []
+    total_in: u64 = 0u64
+    total_out: u64 = 0u64
+    total_tok: u64 = 0u64
+}
+
+priv fn record_batch_response(
+    mut col: BatchCollector,
+    mut logs: Vec<str>,
+    doc_path: str,
+    idx: u64,
+    total_docs: u64,
+    verbose: u64,
+    resp: Result<std.json.Value, gemini_core.GeminiError>,
+) {
+    let fname = gemini_core.file_basename(doc_path)
+    match resp {
+        .Err(err) => {
+            let msg = "[ERROR: Failed to process ${fname}: OCR extraction failed: ${err.message}]"
+            if verbose >= 1u64 { logs.push("[ERROR] ${msg}") }
+            col.failed.push(gemini_ocr_tool_core.DocFailure {
+                file_name: fname,
+                path: doc_path.clone(),
+                error_msg: msg,
+            })
+        }
+        .Ok(val) => {
+            let parsed: Result<gemini_ocr_tool_core.OcrResult, gemini_ocr_tool_core.OcrError> = try {
+                Result.Ok(gemini_ocr_tool_core.extract_ocr_result(val, fname)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match parsed {
+                .Ok(ocr) => {
+                    col.total_in = col.total_in + ocr.input_tokens
+                    col.total_out = col.total_out + ocr.output_tokens
+                    col.total_tok = col.total_tok + ocr.total_tokens
+                    if verbose >= 1u64 {
+                        logs.push("[INFO] Completed ${idx + 1u64}/${total_docs}: ${fname} (${ocr.total_tokens} tokens)")
+                    }
+                    col.results.push(gemini_ocr_tool_core.DocSuccess {
+                        file_name: fname,
+                        path: doc_path.clone(),
+                        result: ocr,
+                    })
+                }
+                .Err(e) => {
+                    let msg = "[ERROR: Failed to process ${fname}: ${e.message}]"
+                    if verbose >= 1u64 { logs.push("[ERROR] ${msg}") }
+                    col.failed.push(gemini_ocr_tool_core.DocFailure {
+                        file_name: fname,
+                        path: doc_path.clone(),
+                        error_msg: msg,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Core batch OCR execution shared by CLI root, `ocr` subcommand, and MCP `ocr_batch`.
+pub fn execute_batch_ocr(
+    glob_pattern: str,
+    output_file: str,
+    flags: OcrFlags,
+) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let (model, prompt, media_res, thinking) = resolve_validated_opts(flags)?
+    let doc_paths = discover_documents(glob_pattern)?
+    let out_path = expand_home(output_file)
+    let logs: Vec<str> = []
+    if flags.verbose >= 1u64 {
+        logs.push("[INFO] Found ${doc_paths.len()} documents matching pattern: ${glob_pattern}")
+    }
+    if flags.dry_run {
+        let (mime0, _, bytes0) = load_document_encoded(doc_paths[0u64], flags.max_dim, flags.jpeg_quality)?
+        let preview = format_dry_run(model, doc_paths, out_path, mime0, bytes0, prompt, media_res, thinking)
+        return CmdOutcome { stdout: preview, stderr: std.text.join(logs, "\n") }
+    }
+    let api_key = resolve_ocr_api_key(flags)?
+    let payloads: Vec<str> = []
+    let i: u64 = 0u64
+    while i < doc_paths.len() {
+        let (mime, b64, nbytes) = load_document_encoded(doc_paths[i], flags.max_dim, flags.jpeg_quality)?
+        if flags.verbose >= 2u64 {
+            logs.push("[DEBUG] Prepared ${doc_paths[i]} (${mime}, ${nbytes} bytes)")
+        }
+        payloads.push(gemini_ocr_tool_core.build_ocr_payload(gemini_ocr_tool_core.OcrRequestSpec {
+            mime_type: mime,
+            data_base64: b64,
+            prompt: prompt.clone(),
+            thinking_level: thinking.clone(),
+            media_resolution: media_res.clone(),
+        }))
+        i = i + 1u64
+    }
+    let rel_path = "/models/${model}:generateContent"
+    let responses = gemini_client.post_json_batch(ocr_gemini_config(), api_key, rel_path, payloads, flags.max_workers)
+    let col = BatchCollector {}
+    let j: u64 = 0u64
+    while j < doc_paths.len() {
+        if j >= responses.len() {
+            let fname = gemini_core.file_basename(doc_paths[j])
+            col.failed.push(gemini_ocr_tool_core.DocFailure {
+                file_name: fname.clone(),
+                path: doc_paths[j].clone(),
+                error_msg: "[ERROR: Failed to process ${fname}: missing batch response]",
+            })
+        } else {
+            record_batch_response(mut col, mut logs, doc_paths[j], j, doc_paths.len(), flags.verbose, responses[j])
+        }
+        j = j + 1u64
+    }
+    let markdown = gemini_ocr_tool_core.assemble_markdown(col.results, col.failed)
+    write_text_file(out_path, markdown)?
+    let report = gemini_ocr_tool_core.BatchReport {
+        model: model,
+        workers: flags.max_workers,
+        total: doc_paths.len(),
+        succeeded: col.results.len(),
+        failed_count: col.failed.len(),
+        input_tokens: col.total_in,
+        output_tokens: col.total_out,
+        total_tokens: col.total_tok,
+        estimated_cost_usd: gemini_ocr_tool_core.calculate_cost(col.total_in, col.total_out),
+        output_file: out_path,
+    }
+    let stdout_s = if flags.json_output {
+        gemini_ocr_tool_core.format_batch_json(report, col.results, col.failed)
+    } else {
+        gemini_ocr_tool_core.format_batch_summary(report)
+    }
+    CmdOutcome { stdout: stdout_s, stderr: std.text.join(logs, "\n") }
+}
+
+/// Core single-file OCR execution shared by `extract` subcommand and MCP `ocr_extract`.
+pub fn execute_single_ocr(
+    file_path: str,
+    flags: OcrFlags,
+) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let (model, prompt, media_res, thinking) = resolve_validated_opts(flags)?
+    let expanded = expand_home(file_path.trim())
+    let (mime, b64, nbytes) = load_document_encoded(expanded, flags.max_dim, flags.jpeg_quality)?
+    if flags.dry_run {
+        let out_name = flags.output ?? "<stdout>"
+        let preview = format_dry_run(model, [expanded], out_name, mime, nbytes, prompt, media_res, thinking)
+        return CmdOutcome { stdout: preview }
+    }
+    let api_key = resolve_ocr_api_key(flags)?
+    let payload = gemini_ocr_tool_core.build_ocr_payload(gemini_ocr_tool_core.OcrRequestSpec {
+        mime_type: mime,
+        data_base64: b64,
+        prompt: prompt,
+        thinking_level: thinking,
+        media_resolution: media_res,
+    })
+    let resp = gemini_client.generate_content(ocr_gemini_config(), api_key, model, payload) catch {
+        e => fail CliError { message: "OCR extraction failed: ${e.message}", exit_code: 1u8 }
+    }
+    let fname = gemini_core.file_basename(expanded)
+    let ocr = gemini_ocr_tool_core.extract_ocr_result(resp, fname) catch {
+        e => fail CliError { message: e.message, exit_code: 1u8 }
+    }
+    let cost = gemini_ocr_tool_core.calculate_cost(ocr.input_tokens, ocr.output_tokens)
+    let saved_to = ""
+    if flags.output is .Some(out_f) {
+        let out_p = expand_home(out_f)
+        write_text_file(out_p, ocr.text)?
+        saved_to = out_p
+    }
+    if flags.json_output {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"model\":")
+        gemini_core.push_json_str(mut out, model)
+        out.push_str(",\"api_version\":\"v1alpha\",\"file\":")
+        gemini_core.push_json_str(mut out, fname)
+        out.push_str(",\"path\":")
+        gemini_core.push_json_str(mut out, expanded)
+        if !saved_to.is_empty() {
+            out.push_str(",\"output_file\":")
+            gemini_core.push_json_str(mut out, saved_to)
+        }
+        out.push_str(",\"input_tokens\":${ocr.input_tokens},\"output_tokens\":${ocr.output_tokens},\"total_tokens\":${ocr.total_tokens}")
+        out.push_str(",\"estimated_cost_usd\":${gemini_core.format_fixed(cost, 6u64)},\"text\":")
+        gemini_core.push_json_str(mut out, ocr.text)
+        out.push_str("}")
+        return CmdOutcome { stdout: out.to_str() ?? "{}" }
+    }
+    if !saved_to.is_empty() {
+        let usd = "$"
+        return CmdOutcome {
+            stdout: "✓ Extracted ${fname} (${ocr.total_tokens} tokens, est. ${usd}${gemini_core.format_fixed(cost, 4u64)}) -> ${saved_to}",
+        }
+    }
+    CmdOutcome { stdout: ocr.text }
+}
+
+pub fn cmd_ocr(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let flags = parse_ocr_flags(args)?
+    if flags.show_version {
+        return CmdOutcome { stdout: gemini_ocr_tool_core.version_line() }
+    }
+    if flags.show_help {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if flags.positionals.len() < 2u64 {
+        fail CliError {
+            message: "Usage: gemini-ocr-tool [OPTIONS] GLOB_PATTERN OUTPUT_FILE (run 'gemini-ocr-tool --help' for examples)",
+            exit_code: 2u8,
+        }
+    }
+    if flags.positionals.len() > 2u64 {
+        fail CliError {
+            message: "Unexpected extra argument '${flags.positionals[2u64]}'. Quote your glob pattern (e.g. \"*.png\") so your shell does not expand it before gemini-ocr-tool.",
+            exit_code: 2u8,
+        }
+    }
+    execute_batch_ocr(flags.positionals[0u64], flags.positionals[1u64], flags)?
+}
+
+pub fn cmd_extract(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let flags = parse_ocr_flags(args)?
+    if flags.show_help {
+        return CmdOutcome { stdout: extract_help_text() }
+    }
+    if flags.positionals.len() != 1u64 {
+        fail CliError {
+            message: "Usage: gemini-ocr-tool extract <FILE> [-o <OUT>] [OPTIONS]",
+            exit_code: 2u8,
+        }
+    }
+    execute_single_ocr(flags.positionals[0u64], flags)?
+}
+
+pub fn cmd_discover(args: [str]) -> CmdOutcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let flags = parse_ocr_flags(args)?
+    if flags.positionals.len() != 1u64 {
+        fail CliError { message: "Usage: gemini-ocr-tool discover <GLOB_PATTERN> [--json]", exit_code: 2u8 }
+    }
+    let docs = discover_documents(flags.positionals[0u64])?
+    if flags.json_output {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"count\":${docs.len()},\"documents\":[")
+        let i: u64 = 0u64
+        while i < docs.len() {
+            if i > 0u64 { out.push_str(",") }
+            let mime = gemini_ocr_tool_core.ocr_mime_type(docs[i]) catch {
+                gemini_ocr_tool_core.OcrError { .. } => "application/octet-stream"
+            }
+            out.push_str("{\"index\":${i + 1u64},\"file\":")
+            gemini_core.push_json_str(mut out, gemini_core.file_basename(docs[i]))
+            out.push_str(",\"path\":")
+            gemini_core.push_json_str(mut out, docs[i])
+            out.push_str(",\"mime_type\":")
+            gemini_core.push_json_str(mut out, mime)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return CmdOutcome { stdout: out.to_str() ?? "{}" }
+    }
+    let lines: Vec<str> = ["Matched ${docs.len()} documents (natural sort order):"]
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let mime = gemini_ocr_tool_core.ocr_mime_type(docs[i]) catch {
+            gemini_ocr_tool_core.OcrError { .. } => "?"
+        }
+        lines.push("  ${i + 1u64}. ${docs[i]}  (${mime})")
+        i = i + 1u64
+    }
+    CmdOutcome { stdout: std.text.join(lines, "\n") }
+}
+
+pub fn cmd_models(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_ocr_tool_core.format_models_json() }
+    }
+    CmdOutcome { stdout: gemini_ocr_tool_core.format_models_list() }
+}
+
+pub fn cmd_presets(args: [str]) -> CmdOutcome {
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_ocr_tool_core.format_presets_json() }
+    }
+    CmdOutcome { stdout: gemini_ocr_tool_core.format_presets_list() }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        fail CliError { message: "Usage: gemini-ocr-tool completion <bash|zsh|fish>", exit_code: 2u8 }
+    }
+    let script = gemini_ocr_tool_core.completion_script(args[0u64]) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    CmdOutcome { stdout: script }
+}
+
+pub fn extract_help_text() -> str {
+    std.text.join([
+        "Usage: gemini-ocr-tool extract [OPTIONS] FILE",
+        "",
+        "Extract text from a single image (PNG/JPG/WEBP/HEIC/HEIF) or PDF via Gemini v1alpha.",
+        "",
+        "Options:",
+        "  -o, --output PATH           Write extracted text to file instead of stdout",
+        "  -m, --model TEXT            Model ID or alias (default: gemini-3.8-flash)",
+        "  --media-resolution LEVEL    v1alpha mediaResolution: default|low|medium|high|ultra-high",
+        "  --thinking-level LEVEL      low (default), minimal, medium, high, none",
+        "  --preset NAME               default, plain, tables, structured, handwriting",
+        "  --prompt TEXT               Custom OCR prompt override",
+        "  --max-dim PX                Downscale raster images to max dimension (JPEG)",
+        "  --jpeg-quality 1..100       JPEG quality when --max-dim is set (default: 85)",
+        "  --api-key TEXT              Override GOOGLE_API_KEY / GEMINI_API_KEY",
+        "  --dry-run                   Print v1alpha request JSON without calling API",
+        "  --json                      Structured JSON output",
+    ], "\n")
+}
+
+pub fn root_help_text() -> str {
+    std.text.join([
+        "Usage: gemini-ocr-tool [OPTIONS] GLOB_PATTERN OUTPUT_FILE",
+        "       gemini-ocr-tool <COMMAND> [OPTIONS]",
+        "",
+        "Native Blood CLI & stdio MCP server for OCR on images (PNG, JPG, JPEG, WEBP, HEIC, HEIF)",
+        "and PDFs using Google Gemini v1alpha (part-level mediaResolution + parallel HTTP/TLS pool).",
+        "",
+        "Commands:",
+        "  ocr GLOB OUTPUT       Batch OCR matching files in natural sort order (default command)",
+        "  extract FILE          OCR a single image or PDF directly to stdout (or -o PATH)",
+        "  discover GLOB         Preview matched files and natural sort order offline",
+        "  models                List Gemini OCR models, aliases, and pricing",
+        "  presets               List built-in OCR prompt presets",
+        "  completion SHELL      Generate bash, zsh, or fish completion script",
+        "  guide                 Print 1-screen agent cheat sheet",
+        "  mcp                   Start native stdio MCP server (warm HTTP/TLS pool)",
+        "",
+        "Options:",
+        "  -v, --verbose               Verbosity level (-v INFO, -vv DEBUG, -vvv TRACE)",
+        "  -m, --model TEXT            Gemini model ID or alias [default: gemini-3.8-flash]",
+        "  --max-workers INTEGER       Max parallel OCR requests [default: 8]",
+        "  --media-resolution LEVEL    v1alpha mediaResolution (default|low|medium|high|ultra-high)",
+        "  --thinking-level LEVEL      Thinking level (low|minimal|medium|high|none) [default: low]",
+        "  --preset NAME               Prompt preset (default|plain|tables|structured|handwriting)",
+        "  --prompt TEXT               Custom OCR prompt override",
+        "  --max-dim PX                Downscale raster images to max PX via native JPEG encoder",
+        "  --jpeg-quality 1..100       JPEG quality with --max-dim [default: 85]",
+        "  --api-key TEXT              Gemini API key (overrides GOOGLE_API_KEY / GEMINI_API_KEY)",
+        "  --use-vertex                Vertex AI compatibility flag (--project, --location)",
+        "  --dry-run                   Preview v1alpha request payload without network calls",
+        "  --json                      Machine-readable JSON output & structured JSON errors",
+        "  --version                   Show version and exit",
+        "  --help                      Show this help and exit",
+        "",
+        "Examples:",
+        "  gemini-ocr-tool \"*.png\" output.md",
+        "  gemini-ocr-tool \"docs/**/*.pdf\" chapter.md --max-workers=8 --media-resolution=high",
+        "  gemini-ocr-tool extract scan.png --preset tables --json",
+        "  gemini-ocr-tool guide",
+    ], "\n")
+}
+
+pub fn guide_text() -> str {
+    std.text.join([
+        "gemini-ocr-tool — Agent-First Quick Guide (Blood 0.0.25 / Gemini v1alpha)",
+        "",
+        "1. AUTHENTICATION",
+        "   Checks --api-key, then GOOGLE_API_KEY, then GEMINI_API_KEY.",
+        "   Endpoint: https://generativelanguage.googleapis.com/v1alpha/models/<model>:generateContent",
+        "",
+        "2. CORE WORKFLOWS",
+        "   Batch Markdown:   gemini-ocr-tool \"scans/*.png\" out.md --max-workers 8 --json",
+        "   Single file:      gemini-ocr-tool extract page.pdf --media-resolution high --json",
+        "   Offline preview:  gemini-ocr-tool discover \"docs/**/*.png\" --json",
+        "   Dry-run payload:  gemini-ocr-tool \"*.png\" out.md --media-resolution high --dry-run",
+        "",
+        "3. MODELS & PRESETS",
+        "   Aliases: flash (gemini-3.8-flash), lite (gemini-3.5-flash-lite), neon (gemini-4-neon),",
+        "            flash-3 (gemini-3-flash-preview), flash-2.5 (gemini-2.5-flash), pro (gemini-2.5-pro).",
+        "   Presets: default, plain, tables, structured, handwriting.",
+        "   Supported files: .png .jpg .jpeg .webp .heic .heif .pdf (natural sort order).",
+        "",
+        "4. IMAGE OPTIMIZATION (NATIVE, ZERO PILLOW)",
+        "   Pass --max-dim 2048 --jpeg-quality 85 to downscale large PNG/JPG/WEBP scans in-process.",
+        "",
+        "5. EXIT CODES",
+        "   0 = success | 1 = API/auth/runtime error | 2 = usage, flag, or missing-file error",
+        "",
+        "6. NATIVE STDIO MCP SERVER (gemini-ocr-tool mcp)",
+        "   Tools: ocr_extract, ocr_batch, ocr_discover, ocr_list_models, ocr_list_presets.",
+        "   Warm HTTP/TLS connection pool reused across all calls.",
+    ], "\n")
+}

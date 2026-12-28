@@ -1,0 +1,220 @@
+/// Offline Gemini Omni pricing estimator, formatters, and shell completion scripts (zero I/O).
+namespace gemini_omni_tool_core
+
+pub struct CostEstimate {
+    pub seconds: f64
+    pub resolution: Resolution
+    pub output_tokens_per_second: u64
+    pub output_cost_usd: f64
+    pub images: u64
+    pub audio_seconds: f64
+    pub video_seconds: f64
+    pub input_cost_usd: f64
+    pub total_cost_usd: f64
+}
+
+pub fn estimate_video_output_cost(seconds: f64, resolution: Resolution) -> f64 {
+    let tokens = seconds * resolution.tokens_per_second().to_f64()
+    tokens * VIDEO_OUTPUT_TOKEN_PRICE_PER_M / 1_000_000.0
+}
+
+pub fn estimate_input_cost(
+    images: u64,
+    audio_seconds: f64,
+    video_seconds: f64,
+    text_tokens: u64,
+) -> f64 {
+    let tokens = images.to_f64() * TOKENS_PER_IMAGE.to_f64()
+        + audio_seconds * TOKENS_PER_AUDIO_SECOND.to_f64()
+        + video_seconds * TOKENS_PER_INPUT_VIDEO_SECOND.to_f64()
+        + text_tokens.to_f64()
+    tokens * INPUT_TOKEN_PRICE_PER_M / 1_000_000.0
+}
+
+pub fn compute_cost_estimate(
+    seconds: f64,
+    resolution: Resolution,
+    images: u64,
+    audio_seconds: f64,
+    video_seconds: f64,
+) -> CostEstimate {
+    let out_c = estimate_video_output_cost(seconds, resolution)
+    let in_c = estimate_input_cost(images, audio_seconds, video_seconds, 0u64)
+    CostEstimate {
+        seconds: seconds,
+        resolution: resolution,
+        output_tokens_per_second: resolution.tokens_per_second(),
+        output_cost_usd: out_c,
+        images: images,
+        audio_seconds: audio_seconds,
+        video_seconds: video_seconds,
+        input_cost_usd: in_c,
+        total_cost_usd: out_c + in_c,
+    }
+}
+
+/// Format a non-negative float compactly like Python's `{v:g}` (e.g. `8.0 -> "8"`, `2.5 -> "2.5"`).
+pub fn format_compact_f64(value: f64) -> str {
+    let s = gemini_core.format_fixed(value, 6u64)
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 { return "0" }
+    s[0u64..end].clone()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = ""
+    let n = width - s.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(" ")
+        i = i + 1u64
+    }
+    out.push(s)
+    out
+}
+
+pub fn format_cost_text(est: CostEstimate) -> str {
+    let sec_s = format_compact_f64(est.seconds)
+    let aud_s = format_compact_f64(est.audio_seconds)
+    let vid_s = format_compact_f64(est.video_seconds)
+    let out_usd = gemini_core.format_fixed(est.output_cost_usd, 4u64)
+    let in_usd = gemini_core.format_fixed(est.input_cost_usd, 4u64)
+    let tot_usd = gemini_core.format_fixed(est.total_cost_usd, 4u64)
+    let d = "$"
+    let l1 = "video output: ${sec_s}s @ ${est.resolution.as_str()} (${est.output_tokens_per_second} tokens/s) = ${d}${out_usd}"
+    let l2 = "input media: ${est.images} image(s), ${aud_s}s audio, ${vid_s}s video = ${d}${in_usd}"
+    let l3 = "total: ${d}${tot_usd}"
+    "${l1}\n${l2}\n${l3}"
+}
+
+pub fn format_cost_json(est: CostEstimate) -> str {
+    let body = "{\"audio_seconds\":${format_compact_f64(est.audio_seconds)},\"images\":${est.images},\"input_cost_usd\":${gemini_core.format_fixed(est.input_cost_usd, 6u64)},\"output_cost_usd\":${gemini_core.format_fixed(est.output_cost_usd, 6u64)},\"output_tokens_per_second\":${est.output_tokens_per_second},\"resolution\":${gemini_core.json_quote(est.resolution.as_str())},\"seconds\":${format_compact_f64(est.seconds)},\"total_cost_usd\":${gemini_core.format_fixed(est.total_cost_usd, 6u64)},\"video_seconds\":${format_compact_f64(est.video_seconds)}}"
+    gemini_core.dump_json_pretty(body)
+}
+
+pub fn format_rates_text() -> str {
+    let d = "$"
+    let in_p = gemini_core.format_fixed(INPUT_TOKEN_PRICE_PER_M, 2u64)
+    let txt_p = gemini_core.format_fixed(TEXT_OUTPUT_TOKEN_PRICE_PER_M, 2u64)
+    let vid_p = gemini_core.format_fixed(VIDEO_OUTPUT_TOKEN_PRICE_PER_M, 2u64)
+    let lines: Vec<str> = [
+        "input:  ${d}${in_p} / 1M tokens (${TOKENS_PER_IMAGE} tokens/image, ${TOKENS_PER_AUDIO_SECOND} tokens/audio-s, ${TOKENS_PER_INPUT_VIDEO_SECOND} tokens/video-s)",
+        "text output: ${d}${txt_p} / 1M tokens (response and reasoning)",
+        "video output: ${d}${vid_p} / 1M tokens, tokens per output second:",
+    ]
+    let res_list = all_resolutions()
+    let i: u64 = 0u64
+    while i < res_list.len() {
+        let r = res_list[i]
+        let tps = r.tokens_per_second()
+        let per_s = estimate_video_output_cost(1.0, r)
+        let per_10s = 10.0 * per_s
+        let r_pad = pad_left(r.as_str(), 5u64)
+        let t_pad = pad_left(std.text.show(tps), 6u64)
+        let per_s_str = gemini_core.format_fixed(per_s, 4u64)
+        let per_10s_str = gemini_core.format_fixed(per_10s, 2u64)
+        lines.push("  ${r_pad}  ${t_pad} tokens/s  (${d}${per_s_str}/s, ${d}${per_10s_str} per 10s)")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn format_rates_json() -> str {
+    let res_list = all_resolutions()
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < res_list.len() {
+        let r = res_list[i]
+        let per_s = estimate_video_output_cost(1.0, r)
+        items.push("{\"cost_per_10s_usd\":${gemini_core.format_fixed(10.0 * per_s, 4u64)},\"cost_per_second_usd\":${gemini_core.format_fixed(per_s, 6u64)},\"resolution\":${gemini_core.json_quote(r.as_str())},\"tokens_per_second\":${r.tokens_per_second()}}")
+        i = i + 1u64
+    }
+    let body = "{\"input_price_per_m_usd\":${gemini_core.format_fixed(INPUT_TOKEN_PRICE_PER_M, 2u64)},\"max_input_video_seconds\":${MAX_INPUT_VIDEO_SECONDS},\"max_total_video_seconds\":${MAX_TOTAL_VIDEO_SECONDS},\"text_output_price_per_m_usd\":${gemini_core.format_fixed(TEXT_OUTPUT_TOKEN_PRICE_PER_M, 2u64)},\"tokens_per_audio_second\":${TOKENS_PER_AUDIO_SECOND},\"tokens_per_image\":${TOKENS_PER_IMAGE},\"tokens_per_input_video_second\":${TOKENS_PER_INPUT_VIDEO_SECOND},\"video_output_price_per_m_usd\":${gemini_core.format_fixed(VIDEO_OUTPUT_TOKEN_PRICE_PER_M, 2u64)},\"video_resolutions\":[${std.text.join(items, ",")}]}"
+    gemini_core.dump_json_pretty(body)
+}
+
+pub fn completion_script(shell: str) -> str fails { gemini_core.GeminiError } {
+    let s = gemini_core.ascii_lower(shell.trim())
+    if s == "bash" {
+        return r#"""
+_gemini_omni_tool_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "video interactions files pricing completion guide mcp --version --help" -- "${cur}") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        video) COMPREPLY=( $(compgen -W "generate edit extend --help" -- "${cur}") ) ;;
+        interactions) COMPREPLY=( $(compgen -W "get --help" -- "${cur}") ) ;;
+        files) COMPREPLY=( $(compgen -W "upload get --help" -- "${cur}") ) ;;
+        pricing) COMPREPLY=( $(compgen -W "cost rates --help" -- "${cur}") ) ;;
+        completion) COMPREPLY=( $(compgen -W "generate --help" -- "${cur}") ) ;;
+    esac
+}
+complete -o default -F _gemini_omni_tool_completions gemini-omni-tool
+"""#
+    }
+    if s == "zsh" {
+        return r#"""
+#compdef gemini-omni-tool
+_gemini_omni_tool() {
+    local -a commands
+    commands=(
+        'video:Generate, edit and extend videos with Gemini Omni'
+        'interactions:Inspect Interactions API interactions'
+        'files:Upload media and inspect Files API state'
+        'pricing:Estimate Gemini Omni costs (offline)'
+        'completion:Generate shell completion scripts'
+        'guide:Print 1-screen agent cheat sheet'
+        'mcp:Run native stdio MCP server'
+    )
+    _arguments -C '1:command:->cmd' '*::arg:->args'
+    case "$state" in
+        cmd) _describe 'command' commands ;;
+        args)
+            case "${words[1]}" in
+                video) _values 'subcommand' generate edit extend ;;
+                interactions) _values 'subcommand' get ;;
+                files) _values 'subcommand' upload get ;;
+                pricing) _values 'subcommand' cost rates ;;
+                completion) _values 'subcommand' generate ;;
+            esac
+            ;;
+    esac
+}
+compdef _gemini_omni_tool gemini-omni-tool
+"""#
+    }
+    if s == "fish" {
+        return r#"""
+complete -c gemini-omni-tool -f -n '__fish_use_subcommand' -a 'video interactions files pricing completion guide mcp'
+complete -c gemini-omni-tool -f -n '__fish_seen_subcommand_from video' -a 'generate edit extend'
+complete -c gemini-omni-tool -f -n '__fish_seen_subcommand_from interactions' -a 'get'
+complete -c gemini-omni-tool -f -n '__fish_seen_subcommand_from files' -a 'upload get'
+complete -c gemini-omni-tool -f -n '__fish_seen_subcommand_from pricing' -a 'cost rates'
+complete -c gemini-omni-tool -f -n '__fish_seen_subcommand_from completion' -a 'generate'
+"""#
+    }
+    if s == "powershell" || s == "pwsh" {
+        return r#"""
+Register-ArgumentCompleter -Native -CommandName gemini-omni-tool -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    @('video','interactions','files','pricing','completion','guide','mcp') |
+        Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+}
+"""#
+    }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported shell '${shell}' (expected bash, zsh, fish, powershell, or pwsh).",
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-transcribe-tool": {
+      "command": "gemini-transcribe-tool",
+      "args": ["mcp"]
+    }
+  }
+}

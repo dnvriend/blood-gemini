@@ -1,0 +1,133 @@
+/// HTTPS client for Gemini Decisions API v2.0 and Gemini Files API resumable uploads.
+namespace gemini_decision_tool_cli
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000u64
+
+pub struct ApiError {
+    pub message: str
+}
+
+impl std.Show for ApiError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ImagePrepOptions {
+    pub max_dim: u32 = 0u32
+    pub jpeg_quality: u32 = 84u32
+    pub bg_rgb: u32 = 0x00ff_ffffu32
+}
+
+pub fn resolve_api_key(override_key: Option<str>) -> str needs { std.sys.Env } fails { ApiError } {
+    if override_key is .Some(k) {
+        if !k.is_empty() { return k.clone() }
+    }
+    match std.sys.Env.var(gemini_decision_tool_core.API_KEY_ENV) {
+        .Some(k) => {
+            if !k.is_empty() { return k }
+            fail ApiError { message: "No API key. Pass --api-key or set the GEMINI_API_KEY environment variable." }
+        }
+        .None => fail ApiError { message: "No API key. Pass --api-key or set the GEMINI_API_KEY environment variable." },
+    }
+}
+
+pub fn default_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 15_000u64,
+        headers_ms: DEFAULT_TIMEOUT_MS,
+        total_ms: DEFAULT_TIMEOUT_MS,
+        idle_ms: 60_000u64,
+    }
+}
+
+pub fn build_decision_request(api_key: str, payload_json: str) -> http.ClientRequest fails { ApiError } {
+    let url = "${gemini_decision_tool_core.BASE_URL}/decisions"
+    try {
+        http.ClientRequest.post(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_json_body(payload_json)
+            .with_timeout(default_http_timeout())
+    } catch {
+        e => fail ApiError { message: "invalid HTTP header: ${e}" }
+    }
+}
+
+pub fn parse_decision_response(resp: http.ClientResponse, url: str) -> std.json.Value fails { ApiError } {
+    let body_text = std.text.from_utf8_slice(resp.body) ?? ""
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail ApiError { message: "HTTP ${resp.status} from ${url}: ${body_text}" }
+    }
+    std.json.Value.parse(body_text) catch {
+        e => fail ApiError { message: "invalid JSON response from ${url}: ${e}" }
+    }
+}
+
+pub fn post_decision(api_key: str, payload_json: str) -> std.json.Value needs { http.Client } fails { ApiError } {
+    gemini_client.post_decision(gemini_client.GeminiConfig.default(), api_key, payload_json) catch {
+        e => fail ApiError { message: e.message }
+    }
+}
+
+pub fn load_prepared_media_bytes(
+    path: str,
+    kind: str,
+    prep: ImagePrepOptions,
+) -> (Vec<u8>, str) needs { std.sys.Fs } fails { ApiError } {
+    let mime = gemini_decision_tool_core.mime_type_for(path, kind) catch {
+        e => fail ApiError { message: e.message }
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        _ => fail ApiError { message: "File not found or unreadable: ${path}" }
+    }
+    if kind == "image" && prep.max_dim > 0u32 {
+        let jpg = gemini_decision_tool_core.prepare_image_jpeg(raw, prep.max_dim, prep.jpeg_quality, prep.bg_rgb) catch {
+            e => fail ApiError { message: e.message }
+        }
+        return (jpg, "image/jpeg")
+    }
+    (raw, mime)
+}
+
+pub fn upload_media_bytes(
+    api_key: str,
+    display_name: str,
+    mime_type: str,
+    move raw: Vec<u8>,
+) -> (str, str) needs { http.Client } fails { ApiError } {
+    let uploaded = gemini_client.upload_bytes(gemini_client.GeminiConfig.default(), api_key, display_name, mime_type, move raw) catch {
+        e => fail ApiError { message: e.message }
+    }
+    (uploaded.uri, uploaded.mime_type)
+}
+
+pub fn build_media_block_json(
+    kind: str,
+    source: str,
+    resolution: Option<gemini_decision_tool_core.MediaResolution>,
+    upload: bool,
+    api_key: Option<str>,
+    prep: ImagePrepOptions,
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let eff_res: Option<gemini_decision_tool_core.MediaResolution> = if kind == "audio" { Option.None } else { resolution }
+    if gemini_decision_tool_core.is_uri(source) {
+        let mime = gemini_decision_tool_core.infer_uri_mime(source, kind)
+        return gemini_decision_tool_core.media_part_json(kind, .None, .Some(source.clone()), mime, eff_res) catch {
+            e => fail ApiError { message: e.message }
+        }
+    }
+    let (bytes, mime) = load_prepared_media_bytes(source, kind, prep)?
+    if upload {
+        let key = resolve_api_key(api_key)?
+        let name = gemini_decision_tool_core.file_basename(source)
+        let (uri, ret_mime) = upload_media_bytes(key, name, mime, move bytes)?
+        return gemini_decision_tool_core.media_part_json(kind, .None, .Some(uri), ret_mime, eff_res) catch {
+            e => fail ApiError { message: e.message }
+        }
+    }
+    let b64 = gemini_decision_tool_core.encode_base64(bytes)
+    gemini_decision_tool_core.media_part_json(kind, .Some(b64), .None, mime, eff_res) catch {
+        e => fail ApiError { message: e.message }
+    }
+}

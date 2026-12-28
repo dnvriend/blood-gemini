@@ -1,0 +1,180 @@
+/// Native stdio MCP server for gemini-ocr-tool with warm HTTP/TLS pooling across OCR calls.
+namespace gemini_ocr_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpExtractArgs {
+    file: str
+    output_file: str = ""
+    model: str = gemini_ocr_tool_core.MODEL_ID
+    preset: str = "default"
+    prompt: str = ""
+    media_resolution: str = ""
+    thinking_level: str = "low"
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 85u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpBatchArgs {
+    glob_pattern: str
+    output_file: str
+    model: str = gemini_ocr_tool_core.MODEL_ID
+    max_workers: u64 = DEFAULT_MAX_WORKERS
+    preset: str = "default"
+    prompt: str = ""
+    media_resolution: str = ""
+    thinking_level: str = "low"
+    max_dim: u64 = 0u64
+    jpeg_quality: u64 = 85u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDiscoverArgs {
+    glob_pattern: str
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_EXTRACT_SCHEMA: str = r#"{"type":"object","properties":{"file":{"type":"string","description":"Path to a single image (.png/.jpg/.jpeg/.webp/.heic/.heif) or .pdf file."},"output_file":{"type":"string","description":"Optional path to write extracted text."},"model":{"type":"string","description":"Gemini model ID or alias (default: gemini-3.8-flash)."},"preset":{"type":"string","description":"Prompt preset: default, plain, tables, structured, handwriting."},"prompt":{"type":"string","description":"Optional custom OCR prompt override."},"media_resolution":{"type":"string","description":"v1alpha mediaResolution: default, low, medium, high, ultra-high."},"thinking_level":{"type":"string","description":"Thinking level: low (default), minimal, medium, high, none."},"max_dim":{"type":"integer","description":"Optional max raster dimension in pixels (downscales to JPEG when > 0)."},"jpeg_quality":{"type":"integer","description":"JPEG quality 1..100 when max_dim > 0 (default 85)."}},"required":["file"],"additionalProperties":false}"#
+
+const MCP_BATCH_SCHEMA: str = r#"{"type":"object","properties":{"glob_pattern":{"type":"string","description":"Glob pattern matching documents (e.g. 'scans/*.png', 'docs/**/*.pdf')."},"output_file":{"type":"string","description":"Output Markdown file path."},"model":{"type":"string","description":"Gemini model ID or alias (default: gemini-3.8-flash)."},"max_workers":{"type":"integer","description":"Max concurrent OCR requests (default: 8)."},"preset":{"type":"string","description":"Prompt preset: default, plain, tables, structured, handwriting."},"prompt":{"type":"string","description":"Optional custom OCR prompt override."},"media_resolution":{"type":"string","description":"v1alpha mediaResolution: default, low, medium, high, ultra-high."},"thinking_level":{"type":"string","description":"Thinking level: low (default), minimal, medium, high, none."},"max_dim":{"type":"integer","description":"Optional max raster dimension in pixels (downscales to JPEG when > 0)."},"jpeg_quality":{"type":"integer","description":"JPEG quality 1..100 when max_dim > 0 (default 85)."}},"required":["glob_pattern","output_file"],"additionalProperties":false}"#
+
+const MCP_DISCOVER_SCHEMA: str = r#"{"type":"object","properties":{"glob_pattern":{"type":"string","description":"Glob pattern to preview matched documents in natural sort order."}},"required":["glob_pattern"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "ocr_extract",
+                    "Extract verbatim text from a single image or PDF using Gemini v1alpha over a warm HTTP/TLS pool.",
+                    mcp.Schema.parse(MCP_EXTRACT_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "ocr_batch",
+                    "Discover and OCR multiple images/PDFs in parallel (natural sort order) and write combined Markdown to output_file.",
+                    mcp.Schema.parse(MCP_BATCH_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "ocr_discover",
+                    "Preview which supported OCR documents match a glob pattern and their natural sort order without calling the API.",
+                    mcp.Schema.parse(MCP_DISCOVER_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "ocr_list_models",
+                    "List Gemini OCR models, aliases, v1alpha details, and pricing.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "ocr_list_presets",
+                    "List built-in OCR prompt presets.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_ocr_tool_core.APP_NAME.clone(),
+            gemini_ocr_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini OCR server over Gemini v1alpha with a warm HTTP/TLS pool. Use ocr_discover first to verify large globs, ocr_extract for single files, and ocr_batch to write multi-page Markdown to disk.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message, exit_code: 1u8 }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message, exit_code: 1u8 }
+    }
+}
+
+priv struct McpOcrOptions {
+    model: str
+    max_workers: u64 = 1u64
+    preset: str
+    prompt: str
+    media_resolution: str
+    thinking_level: str
+    max_dim: u64
+    jpeg_quality: u64
+    output_file: str = ""
+}
+
+priv fn build_mcp_ocr_flags(opts: McpOcrOptions) -> OcrFlags {
+    OcrFlags {
+        model: opts.model.clone(),
+        max_workers: if opts.max_workers < 1u64 { 1u64 } else { opts.max_workers },
+        preset: opts.preset.clone(),
+        prompt: if opts.prompt.is_empty() { Option.None } else { Option.Some(opts.prompt.clone()) },
+        media_resolution: opts.media_resolution.clone(),
+        thinking_level: opts.thinking_level.clone(),
+        max_dim: opts.max_dim.to_u32(),
+        jpeg_quality: opts.jpeg_quality.to_u32(),
+        output: if opts.output_file.is_empty() { Option.None } else { Option.Some(opts.output_file.clone()) },
+        json_output: true,
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs } {
+    try {
+        match call.name {
+            "ocr_extract" => {
+                let a = call.decode<McpExtractArgs>()?
+                let flags = build_mcp_ocr_flags(McpOcrOptions {
+                    model: a.model,
+                    preset: a.preset,
+                    prompt: a.prompt,
+                    media_resolution: a.media_resolution,
+                    thinking_level: a.thinking_level,
+                    max_dim: a.max_dim,
+                    jpeg_quality: a.jpeg_quality,
+                    output_file: a.output_file,
+                })
+                let res = execute_single_ocr(a.file, flags)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "ocr_batch" => {
+                let a = call.decode<McpBatchArgs>()?
+                let flags = build_mcp_ocr_flags(McpOcrOptions {
+                    model: a.model,
+                    max_workers: a.max_workers,
+                    preset: a.preset,
+                    prompt: a.prompt,
+                    media_resolution: a.media_resolution,
+                    thinking_level: a.thinking_level,
+                    max_dim: a.max_dim,
+                    jpeg_quality: a.jpeg_quality,
+                })
+                let res = execute_batch_ocr(a.glob_pattern, a.output_file, flags)?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "ocr_discover" => {
+                let a = call.decode<McpDiscoverArgs>()?
+                let res = cmd_discover([a.glob_pattern, "--json"])?
+                mcp.Tool.Result.text(res.stdout)
+            }
+            "ocr_list_models" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(cmd_models(["--json"]).stdout.clone())
+            }
+            "ocr_list_presets" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(cmd_presets(["--json"]).stdout.clone())
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

@@ -1,0 +1,165 @@
+/// Pure core types, constants, formatting helpers, and offline pricing for Gemini Decisions API v2.0.
+namespace gemini_decision_tool_core
+
+pub const APP_NAME: str = "gemini-decision-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
+pub const API_KEY_ENV: str = "GEMINI_API_KEY"
+
+pub const DECISION_2_MODEL: str = "gemini-decision-2"
+pub const DECISION_1_MODEL: str = "gemini-decision-1"
+
+pub const INPUT_COST_PER_MILLION_USD: f64 = 0.10
+pub const CONTEXT_WINDOW_TOKENS: u64 = 262_144
+pub const MAX_QUESTIONS: u64 = 1_000
+pub const MIN_OPTIONS: u64 = 2
+pub const MAX_OPTIONS: u64 = 255
+
+pub struct CoreError {
+    pub message: str
+}
+
+impl std.Show for CoreError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Model {
+    Decision2
+    Decision1
+}
+
+pub fn Model.as_str(m: Model) -> str {
+    match m {
+        .Decision2 => DECISION_2_MODEL,
+        .Decision1 => DECISION_1_MODEL,
+    }
+}
+
+pub fn Model.parse(raw: str) -> Model fails { CoreError } {
+    if raw == DECISION_2_MODEL { return .Decision2 }
+    if raw == DECISION_1_MODEL { return .Decision1 }
+    fail CoreError { message: "unsupported model '${raw}' (expected gemini-decision-2 or gemini-decision-1)" }
+}
+
+@derive(Copy, Eq)
+pub enum MediaResolution {
+    Low
+    Medium
+    High
+    UltraHigh
+}
+
+pub fn MediaResolution.as_str(r: MediaResolution) -> str {
+    match r {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .UltraHigh => "ultra_high",
+    }
+}
+
+pub fn MediaResolution.parse(raw: str) -> MediaResolution fails { CoreError } {
+    if raw == "low" { return .Low }
+    if raw == "medium" { return .Medium }
+    if raw == "high" { return .High }
+    if raw == "ultra_high" { return .UltraHigh }
+    fail CoreError { message: "unsupported media resolution '${raw}' (expected low, medium, high, or ultra_high)" }
+}
+
+@derive(Copy, Eq)
+pub enum GateVerdict {
+    Pass
+    Fail
+    Escalate
+}
+
+pub fn GateVerdict.as_str(v: GateVerdict) -> str {
+    match v {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Escalate => "escalate",
+    }
+}
+
+pub fn GateVerdict.as_upper(v: GateVerdict) -> str {
+    match v {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Escalate => "ESCALATE",
+    }
+}
+
+pub const EXIT_PASS: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_FAIL: u8 = 2u8
+pub const EXIT_ESCALATE: u8 = 3u8
+
+pub fn version_line() -> str {
+    "${APP_NAME} version ${APP_VERSION}"
+}
+
+pub fn estimate_cost(input_tokens: u64, requests: u64) -> f64 {
+    (input_tokens.to_f64() * requests.to_f64() / 1_000_000.0) * INPUT_COST_PER_MILLION_USD
+}
+
+pub fn format_commas_u64(n: u64) -> str {
+    let digits = std.text.show(n)
+    let len = digits.len()
+    if len <= 3u64 { return digits }
+    let out = ""
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(digits[i..(i + 1u64)])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_fixed(value: f64, decimals: u64) -> str {
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let scale: u64 = 1u64
+    let d: u64 = 0u64
+    while d < decimals {
+        scale = scale * 10u64
+        d = d + 1u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_s = std.text.show(frac)
+    let pad = ""
+    let p = frac_s.len()
+    while p < decimals {
+        pad.push("0")
+        p = p + 1u64
+    }
+    let prefix = if neg && scaled > 0u64 { "-" } else { "" }
+    "${prefix}${whole}.${pad}${frac_s}"
+}
+
+pub fn round4(value: f64) -> f64 {
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let scaled = (abs_v * 10000.0 + 0.5).to_u64().to_f64() / 10000.0
+    if neg { 0.0 - scaled } else { scaled }
+}
+
+pub fn format_pricing_cost(model: Model, tokens: u64, requests: u64) -> str {
+    let total = estimate_cost(tokens, requests)
+    let total_tokens = tokens * requests
+    let cost_str = format_fixed(total, 6u64)
+    let usd = "$"
+    "${model.as_str()}: ${requests} request(s) x ${format_commas_u64(tokens)} tokens = ${format_commas_u64(total_tokens)} input tokens @ ${usd}0.10/1M = ${usd}${cost_str}"
+}
+
+pub fn format_pricing_rates() -> str {
+    let ctx = format_commas_u64(CONTEXT_WINDOW_TOKENS)
+    "model                     input/1M   output/1M   context_window   questions/req\ngemini-decision-2 (def)   $0.10      $0.00       ${ctx}          1-1,000\ngemini-decision-1         $0.10      $0.00       ${ctx}          1-1,000"
+}

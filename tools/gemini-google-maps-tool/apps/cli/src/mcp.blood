@@ -1,0 +1,122 @@
+/// Native stdio MCP server for gemini-google-maps-tool with warm HTTP/TLS pooling.
+namespace gemini_google_maps_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpMapsQueryArgs {
+    query: str
+    lat_lon: str = ""
+    model: str = "flash-lite"
+    include_grounding: bool = true
+    enable_widget: bool = false
+    format: str = "json"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpParseLatLonArgs {
+    lat_lon: str
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_QUERY_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"Location-aware question or search query for Google Maps grounding."},"lat_lon":{"type":"string","description":"Optional location context in 'lat,lon' format (e.g. '52.37,4.89')."},"model":{"type":"string","description":"Model alias or ID: 'flash-lite' (default, gemini-3.5-flash-lite), 'flash' (gemini-2.5-flash), 'flash-3.8' (gemini-3.8-flash), or any gemini-* model ID."},"include_grounding":{"type":"boolean","description":"Include grounding_metadata (places, URIs, place_ids, supports, widget token). Default true."},"enable_widget":{"type":"boolean","description":"Request googleMapsWidgetContextToken for Google Maps contextual widget. Default false."},"format":{"type":"string","enum":["json","text","markdown"],"description":"Output format: 'json' (default) or 'text'/'markdown' with ## Sources links."}},"required":["query"],"additionalProperties":false}"#
+
+const MCP_PARSE_LAT_LON_SCHEMA: str = r#"{"type":"object","properties":{"lat_lon":{"type":"string","description":"Coordinate string in 'lat,lon' format (e.g. '37.78193,-122.40476')."}},"required":["lat_lon"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "maps_query",
+                    "Query Gemini with Google Maps grounding (250M+ places) over a warm HTTP/TLS pool, returning grounded response text, place citations, URIs, place IDs, and optional widget context token.",
+                    mcp.Schema.parse(MCP_QUERY_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "maps_parse_lat_lon",
+                    "Validate and parse a 'lat,lon' coordinate string into structured latitude/longitude numbers.",
+                    mcp.Schema.parse(MCP_PARSE_LAT_LON_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "maps_list_models",
+                    "List supported Gemini Google Maps grounding models and aliases.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_google_maps_tool_core.APP_NAME.clone(),
+            gemini_google_maps_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini Google Maps Grounding server over a warm TLS pool. Use maps_query with optional lat_lon ('lat,lon') for location-grounded answers and place citations; default model is flash-lite (gemini-3.5-flash-lite).")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { message: message }
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env } {
+    try {
+        match call.name {
+            "maps_query" => {
+                let a = call.decode<McpMapsQueryArgs>()?
+                let loc: Option<gemini_google_maps_tool_core.LatLng> = if a.lat_lon.trim().is_empty() {
+                    Option.None
+                } else {
+                    let parsed = gemini_google_maps_tool_core.parse_lat_lon(a.lat_lon) catch {
+                        e => fail CliError { message: e.message }
+                    }
+                    Option.Some(parsed)
+                }
+                let fmt = gemini_core.ascii_lower(a.format.trim())
+                if fmt != "json" && fmt != "text" && fmt != "markdown" {
+                    fail CliError { message: "Unsupported format '${a.format}' (use json, text, or markdown)" }
+                }
+                let want_md = fmt == "text" || fmt == "markdown"
+                let need_grounding = a.include_grounding || want_md
+                let (result, _, _) = execute_maps_query(MapsExecSpec {
+                    query: a.query,
+                    lat_lon: loc,
+                    model_raw: a.model,
+                    include_grounding: need_grounding,
+                    enable_widget: a.enable_widget,
+                })?
+                let out = if want_md {
+                    gemini_google_maps_tool_core.format_result_markdown(result)
+                } else {
+                    gemini_google_maps_tool_core.format_result_json(result, a.include_grounding)
+                }
+                mcp.Tool.Result.text(out)
+            }
+            "maps_parse_lat_lon" => {
+                let a = call.decode<McpParseLatLonArgs>()?
+                let ll = gemini_google_maps_tool_core.parse_lat_lon(a.lat_lon) catch {
+                    e => fail CliError { message: e.message }
+                }
+                let body = "{\"latitude\":${ll.latitude},\"longitude\":${ll.longitude},\"formatted\":\"${ll.latitude},${ll.longitude}\"}"
+                mcp.Tool.Result.text(gemini_core.dump_json_pretty(body))
+            }
+            "maps_list_models" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(gemini_google_maps_tool_core.format_models_json())
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

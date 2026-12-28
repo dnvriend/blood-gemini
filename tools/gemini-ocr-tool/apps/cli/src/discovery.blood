@@ -1,0 +1,152 @@
+/// Filesystem document discovery, natural-order traversal, image resizing, and UTF-8 writing.
+namespace gemini_ocr_tool_cli
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+priv fn walk_collect(
+    dir: str,
+    rel_prefix: str,
+    rel_pattern: str,
+    recursive: bool,
+    mut matches: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let kind = entries[i].kind
+        let full = if dir == "." {
+            name.clone()
+        } else {
+            std.path.join(dir, name)
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            "${rel_prefix}/${name}"
+        }
+        if kind == .Dir {
+            if recursive {
+                walk_collect(full, rel, rel_pattern, true, mut matches)
+            }
+        } else if kind == .File || (kind == .Symlink && is_regular_file(full)) {
+            if gemini_ocr_tool_core.glob_match(rel_pattern, rel) {
+                matches.push(full)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Discover and naturally sort OCR documents matching `glob_pattern` (file path, `*`, `?`, `[...]`, `**`).
+pub fn discover_documents(glob_pattern: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let expanded = expand_home(glob_pattern.trim())
+    if expanded.is_empty() {
+        fail CliError { message: "Glob pattern cannot be empty.", exit_code: 2u8 }
+    }
+    if !gemini_ocr_tool_core.has_glob_meta(expanded) && is_regular_file(expanded) {
+        if !gemini_ocr_tool_core.is_supported_ocr_file(expanded) {
+            fail CliError {
+                message: "No supported documents found matching: ${glob_pattern}",
+                exit_code: 2u8,
+            }
+        }
+        return [expanded]
+    }
+    let plan = gemini_ocr_tool_core.plan_glob(expanded)
+    let base_exists = std.sys.Fs.exists(plan.base_dir) catch { std.sys.IoError { .. } => false }
+    if !base_exists {
+        fail CliError {
+            message: "No files match pattern: ${glob_pattern}",
+            exit_code: 2u8,
+        }
+    }
+    let raw_matches: Vec<str> = []
+    walk_collect(plan.base_dir, "", plan.rel_pattern, plan.recursive, mut raw_matches)
+    if raw_matches.is_empty() {
+        fail CliError {
+            message: "No files match pattern: ${glob_pattern}",
+            exit_code: 2u8,
+        }
+    }
+    let supported: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_matches.len() {
+        if gemini_ocr_tool_core.is_supported_ocr_file(raw_matches[i]) {
+            supported.push(raw_matches[i].clone())
+        }
+        i = i + 1u64
+    }
+    if supported.is_empty() {
+        fail CliError {
+            message: "No supported documents found matching: ${glob_pattern}",
+            exit_code: 2u8,
+        }
+    }
+    gemini_ocr_tool_core.sort_paths_naturally(supported)
+}
+
+/// Read a document file, optionally downscaling raster images via Blood's native JPEG encoder
+/// (`gemini_core.prepare_image_jpeg`, replacing Pillow), and return `(mime_type, base64_data, byte_len)`.
+pub fn load_document_encoded(
+    path: str,
+    max_dim: u32,
+    jpeg_quality: u32,
+) -> (str, str, u64) needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail CliError { message: "File not found: ${path}", exit_code: 2u8 }
+    }
+    let mime = gemini_ocr_tool_core.ocr_mime_type(path) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to read file: ${path}", exit_code: 2u8 }
+    }
+    if max_dim > 0u32 && gemini_ocr_tool_core.is_raster_resizable(path) {
+        let resized = gemini_core.prepare_image_jpeg(raw, max_dim, jpeg_quality, 0x00FF_FFFFu32) catch {
+            e => fail CliError { message: "Failed to prepare image ${path}: ${e.message}", exit_code: 2u8 }
+        }
+        let n = resized.len()
+        return ("image/jpeg", gemini_core.encode_base64(resized), n)
+    }
+    let n = raw.len()
+    (mime, gemini_core.encode_base64(raw), n)
+}
+
+pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail CliError { message: "Failed to create directory: ${dir}", exit_code: 1u8 }
+            }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b)) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to write output file: ${path}", exit_code: 1u8 }
+    }
+}

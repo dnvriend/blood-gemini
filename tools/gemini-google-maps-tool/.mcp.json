@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-google-maps-tool": {
+      "command": "gemini-google-maps-tool",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -1,0 +1,50 @@
+namespace gemini_tts_tool_cli
+
+test "cli version list-voices list-models and dry-run" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-tts-tool, version 1.0.0"
+
+        let voices = dispatch_cli(["list-voices"])?
+        assert voices.stdout.contains("Puck")
+        assert voices.stdout.contains("Sulafat")
+
+        let models = dispatch_cli(["list-models"])?
+        assert models.stdout.contains("gemini-3.8-flash-tts")
+
+        let dry = dispatch_cli(["synthesize", "Hello world", "-o", "out.wav", "--voice", "Leda", "--style", "Calm", "--dry-run"])?
+        assert dry.stdout.contains("\"voiceName\": \"Leda\"")
+        assert dry.stdout.contains("\"speechMetadata\"")
+    }
+}
+
+test "cli stubbed synthesize writes valid 48 kHz uncompressed WAV" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-tts-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        // 64 samples of 24 kHz mono PCM
+        let pcm = std.bytes.Bytes.with_capacity(128u64)
+        let i: u64 = 0u64
+        while i < 64u64 {
+            pcm.push_u16_le(8000u16)
+            i = i + 1u64
+        }
+        let b64 = gemini_core.encode_base64(std.bytes.Bytes.into_vec(move pcm))
+        let reply = "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/L16\",\"data\":\"${b64}\"}}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":120}}"
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-3.8-flash-tts:generateContent", 200u16, reply)
+
+        let out_wav = std.path.join(tmp.path(), "hello.wav")
+        let res = dispatch_cli(["synthesize", "Hello world", "-o", out_wav.clone(), "--api-key", "test-key"])?
+        assert res.stderr.contains("Speech synthesized successfully")
+        assert res.stderr.contains("10 in / 120 audio out")
+
+        let saved = std.sys.Fs.read(out_wav)?
+        // 44-byte RIFF header + 128 samples * 2 bytes = 300 bytes
+        assert saved.len() == 44u64 + 256u64
+        let info = gemini_core.extract_pcm_and_rate(saved)?
+        assert info.sample_rate == 48_000u32
+        assert info.channels == 1u16
+        assert info.sample_width == 2u16
+    }
+}

@@ -1,0 +1,548 @@
+/// Pure generateContent request builders, chat session serialization, and response extractors.
+namespace gemini_nano_banana_tool_core
+
+pub struct InlineImagePart {
+    pub mime_type: str
+    pub data_b64: str
+}
+
+pub struct GeneratePayloadInput {
+    pub prompt: str
+    pub model: str
+    pub aspect_ratio: str = "1:1"
+    pub resolution: Option<str> = .None
+    pub thinking_level: Option<str> = .None
+    pub include_thoughts: bool = false
+    pub use_search: bool = false
+    pub use_image_search: bool = false
+    pub ref_images: Vec<InlineImagePart> = []
+    pub prompt_first: bool = false
+}
+
+pub struct ChatTurn {
+    pub turn: u64
+    pub prompt: str
+    pub output_path: str
+    pub response_text: Option<str> = .None
+    pub thought_signature: Option<str> = .None
+    pub timestamp: str = ""
+}
+
+pub struct ChatSession {
+    pub turns: Vec<ChatTurn> = []
+    pub model: Option<str> = .None
+    pub aspect_ratio: Option<str> = .None
+}
+
+pub struct GroundingChunk {
+    pub uri: str = ""
+    pub title: str = ""
+    pub image_uri: str = ""
+}
+
+pub struct GroundingMetadata {
+    pub search_entry_point: Option<str> = .None
+    pub chunks: Vec<GroundingChunk> = []
+    pub image_search_queries: Vec<str> = []
+}
+
+pub struct ExtractedImage {
+    pub image_bytes: Vec<u8>
+    pub mime_type: str
+    pub token_count: u64
+    pub estimated_cost_usd: f64
+    pub response_text: Option<str>
+    pub thought_count: u64
+    pub thought_signature: Option<str>
+    pub finish_reason: str
+    pub grounding: Option<GroundingMetadata>
+}
+
+pub fn json_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => Option.None,
+    }
+}
+
+pub fn json_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    json_opt_str(v, key) ?? fallback.clone()
+}
+
+priv fn push_inline_part(mut b: std.bytes.Bytes, part: InlineImagePart) {
+    b.push_str("{\"inlineData\":{\"mimeType\":")
+    gemini_core.push_json_str(mut b, part.mime_type)
+    b.push_str(",\"data\":")
+    gemini_core.push_json_str(mut b, part.data_b64)
+    b.push_str("}}")
+}
+
+priv fn push_generation_config(
+    mut b: std.bytes.Bytes,
+    model: str,
+    aspect_ratio: str,
+    resolution: Option<str>,
+    thinking_level: Option<str>,
+    include_thoughts: bool,
+    mut warnings: Vec<str>,
+) {
+    b.push_str("{\"responseModalities\":[\"TEXT\",\"IMAGE\"],\"imageConfig\":{\"aspectRatio\":")
+    gemini_core.push_json_str(mut b, aspect_ratio)
+    if resolution is .Some(res) {
+        b.push_str(",\"imageSize\":")
+        gemini_core.push_json_str(mut b, res)
+    }
+    b.push_str("}")
+    let supports_thinking = match find_model_spec(model) {
+        .Some(m) => m.supports_thinking_level,
+        .None => false,
+    }
+    if thinking_level is .Some(_) && !supports_thinking {
+        warnings.push("Model '${model}' does not support --thinking-level; the option is ignored")
+    }
+    if (thinking_level.is_some() && supports_thinking) || include_thoughts {
+        let lvl = match thinking_level {
+            .Some(l) => l.clone(),
+            .None => "MINIMAL",
+        }
+        b.push_str(",\"thinkingConfig\":{\"thinkingLevel\":")
+        gemini_core.push_json_str(mut b, lvl)
+        b.push_str(",\"includeThoughts\":")
+        b.push_str(if include_thoughts { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("}")
+}
+
+priv fn build_search_tools_json(
+    use_search: bool,
+    use_image_search: bool,
+    model: str,
+    mut warnings: Vec<str>,
+) -> Option<str> {
+    if !use_search && !use_image_search {
+        return Option.None
+    }
+    let spec = find_model_spec(model)
+    let can_search = match spec {
+        .Some(m) => m.supports_search,
+        .None => true,
+    }
+    if !can_search {
+        warnings.push("Google Search grounding is not supported on ${model}. Ignoring search flags for this generation.")
+        return Option.None
+    }
+    let can_img_search = match spec {
+        .Some(m) => m.supports_image_search,
+        .None => false,
+    }
+    if use_image_search {
+        if !can_img_search {
+            warnings.push("Image search is only supported on gemini-3.1-flash-image, gemini-nano-banana-2.1. Falling back to basic Google Search for model '${model}'.")
+            return Option.Some("[{\"googleSearch\":{}}]")
+        }
+        return Option.Some("[{\"googleSearch\":{\"searchTypes\":{\"webSearch\":{},\"imageSearch\":{}}}}]")
+    }
+    Option.Some("[{\"googleSearch\":{}}]")
+}
+
+pub fn build_generate_payload(input: GeneratePayloadInput) -> (str, Vec<str>) {
+    let warnings: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contents\":[{\"role\":\"user\",\"parts\":[")
+    let wrote_part = false
+    if input.prompt_first {
+        b.push_str("{\"text\":")
+        gemini_core.push_json_str(mut b, input.prompt)
+        b.push_str("}")
+        wrote_part = true
+    }
+    let i: u64 = 0u64
+    while i < input.ref_images.len() {
+        if wrote_part { b.push_str(",") }
+        push_inline_part(mut b, input.ref_images[i])
+        wrote_part = true
+        i = i + 1u64
+    }
+    if !input.prompt_first {
+        if wrote_part { b.push_str(",") }
+        b.push_str("{\"text\":")
+        gemini_core.push_json_str(mut b, input.prompt)
+        b.push_str("}")
+    }
+    b.push_str("]}],\"generationConfig\":")
+    push_generation_config(
+        mut b,
+        input.model,
+        input.aspect_ratio,
+        input.resolution,
+        input.thinking_level,
+        input.include_thoughts,
+        mut warnings,
+    )
+    let tools_opt = build_search_tools_json(input.use_search, input.use_image_search, input.model, mut warnings)
+    if tools_opt is .Some(tjson) {
+        b.push_str(",\"tools\":")
+        b.push_str(tjson)
+    }
+    b.push_str("}")
+    (b.to_str() ?? "{}", warnings)
+}
+
+priv fn push_chat_history_turn(mut b: std.bytes.Bytes, t: ChatTurn, prev_image: Option<InlineImagePart>) {
+    b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut b, t.prompt)
+    b.push_str("}]},{\"role\":\"model\",\"parts\":[")
+    let mp_wrote = false
+    if prev_image is .Some(img) {
+        push_inline_part(mut b, img)
+        mp_wrote = true
+    }
+    let reply_txt = match t.response_text {
+        .Some(rt) => rt.clone(),
+        .None => "Generated image for turn ${t.turn}.",
+    }
+    if mp_wrote { b.push_str(",") }
+    b.push_str("{\"text\":")
+    gemini_core.push_json_str(mut b, reply_txt)
+    if t.thought_signature is .Some(sig) {
+        if !sig.is_empty() {
+            b.push_str(",\"thoughtSignature\":")
+            gemini_core.push_json_str(mut b, sig)
+        }
+    }
+    b.push_str("}]}")
+}
+
+pub struct ChatPayloadInput {
+    pub prompt: str
+    pub model: str
+    pub aspect_ratio: str = "1:1"
+    pub resolution: Option<str> = .None
+    pub thinking_level: Option<str> = .None
+    pub include_thoughts: bool = false
+    pub use_search: bool = false
+}
+
+pub fn build_chat_payload(
+    history: [ChatTurn],
+    prev_image: Option<InlineImagePart>,
+    req: ChatPayloadInput,
+) -> (str, Vec<str>) {
+    let warnings: Vec<str> = []
+    if req.model == "gemini-3.1-flash-lite-image" {
+        warnings.push("Nano Banana Lite is not optimized for multi-turn sequential editing; consider -m gemini-3.1-flash-image for iterative chat sessions")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contents\":[")
+    let last_idx = if history.is_empty() { 0u64 } else { history.len() - 1u64 }
+    let i: u64 = 0u64
+    while i < history.len() {
+        if i > 0u64 { b.push_str(",") }
+        if i == last_idx {
+            push_chat_history_turn(mut b, history[i], prev_image)
+        } else {
+            push_chat_history_turn(mut b, history[i], Option.None)
+        }
+        i = i + 1u64
+    }
+    if !history.is_empty() { b.push_str(",") }
+    b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut b, req.prompt)
+    b.push_str("}]}],\"generationConfig\":")
+    push_generation_config(mut b, req.model, req.aspect_ratio, req.resolution, req.thinking_level, req.include_thoughts, mut warnings)
+    let tools_opt = build_search_tools_json(req.use_search, false, req.model, mut warnings)
+    if tools_opt is .Some(tjson) {
+        b.push_str(",\"tools\":")
+        b.push_str(tjson)
+    }
+    b.push_str("}")
+    (b.to_str() ?? "{}", warnings)
+}
+
+priv fn parse_grounding_chunk(item: view std.json.Value) -> Option<GroundingChunk> {
+    let uri = match item.get_view("web") {
+        .Some(w) => json_str_or(w, "uri", ""),
+        .None => "",
+    }
+    let title = match item.get_view("web") {
+        .Some(w) => json_str_or(w, "title", ""),
+        .None => "",
+    }
+    let image_uri = json_str_or(item, "imageUri", "")
+    if uri.is_empty() && title.is_empty() && image_uri.is_empty() {
+        return Option.None
+    }
+    Option.Some(GroundingChunk { uri: uri, title: title, image_uri: image_uri })
+}
+
+priv fn extract_grounding_chunks(gm: view std.json.Value) -> Vec<GroundingChunk> {
+    let chunks: Vec<GroundingChunk> = []
+    let arr_v = match gm.get_view("groundingChunks") {
+        .Some(v) => v,
+        .None => return chunks,
+    }
+    let i: u64 = 0u64
+    while i < arr_v.len() {
+        if arr_v.at_view(i) is .Some(item) {
+            if parse_grounding_chunk(item) is .Some(c) { chunks.push(c) }
+        }
+        i = i + 1u64
+    }
+    chunks
+}
+
+priv fn extract_string_array(obj: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_v = match obj.get_view(key) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let i: u64 = 0u64
+    while i < arr_v.len() {
+        if arr_v.at_view(i) is .Some(el) {
+            if el.as_str() is .Some(s) { out.push(s) }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_grounding(candidate: view std.json.Value) -> Option<GroundingMetadata> {
+    let gm = match candidate.get_view("groundingMetadata") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let entry: Option<str> = match gm.get_view("searchEntryPoint") {
+        .Some(ep) => json_opt_str(ep, "renderedContent"),
+        .None => Option.None,
+    }
+    let chunks = extract_grounding_chunks(gm)
+    let queries = extract_string_array(gm, "imageSearchQueries")
+    if entry.is_none() && chunks.is_empty() && queries.is_empty() {
+        return Option.None
+    }
+    Option.Some(GroundingMetadata { search_entry_point: entry, chunks: chunks, image_search_queries: queries })
+}
+
+priv struct CollectedParts {
+    pub img_b64: str = ""
+    pub img_mime: str = "image/png"
+    pub thought_count: u64 = 0u64
+    pub thought_sig: Option<str> = .None
+    pub text_parts: Vec<str> = []
+}
+
+priv fn visit_response_part(part: view std.json.Value, mut acc: CollectedParts) {
+    if json_opt_str(part, "thoughtSignature") is .Some(sig) {
+        if !sig.is_empty() { acc.thought_sig = Option.Some(sig) }
+    }
+    let is_thought = match part.get_view("thought") {
+        .Some(tv) => tv.as_bool() ?? false,
+        .None => false,
+    }
+    if is_thought {
+        acc.thought_count = acc.thought_count + 1u64
+        return ()
+    }
+    let inline_opt: Option<view std.json.Value> = match part.get_view("inlineData") {
+        .Some(iv) => Option.Some(iv),
+        .None => part.get_view("inline_data"),
+    }
+    if inline_opt is .Some(iv) {
+        if acc.img_b64.is_empty() {
+            acc.img_b64 = json_str_or(iv, "data", "")
+            let mime = json_opt_str(iv, "mimeType") ?? json_str_or(iv, "mime_type", "image/png")
+            if !mime.is_empty() { acc.img_mime = mime }
+        }
+        return ()
+    }
+    if json_opt_str(part, "text") is .Some(ts) {
+        if !ts.is_empty() { acc.text_parts.push(ts) }
+    }
+}
+
+pub fn extract_generate_response(
+    resp: std.json.Value,
+    model: str,
+    include_grounding: bool,
+) -> ExtractedImage fails { gemini_core.GeminiError } {
+    let cand = match resp.get_view("candidates") {
+        .Some(v) => match v.at_view(0u64) {
+            .Some(c0) => c0,
+            .None => fail gemini_core.GeminiError {
+                kind: .Protocol,
+                message: "No candidates returned from API. Request may have been blocked.",
+            },
+        },
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No candidates returned from API. Request may have been blocked.",
+        },
+    }
+    let finish_reason = json_str_or(cand, "finishReason", "UNKNOWN")
+    let parts_v = match cand.get_view("content") {
+        .Some(c) => match c.get_view("parts") {
+            .Some(p) => p,
+            .None => fail gemini_core.GeminiError {
+                kind: .Protocol,
+                message: "No content generated. Finish reason: ${finish_reason}. The prompt may have been blocked by safety filters.",
+            },
+        },
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No content generated. Finish reason: ${finish_reason}. The prompt may have been blocked by safety filters.",
+        },
+    }
+    if parts_v.len() == 0u64 {
+        fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No content generated. Finish reason: ${finish_reason}. The prompt may have been blocked by safety filters.",
+        }
+    }
+    let acc = CollectedParts {}
+    let i: u64 = 0u64
+    while i < parts_v.len() {
+        if parts_v.at_view(i) is .Some(p) { visit_response_part(p, mut acc) }
+        i = i + 1u64
+    }
+    if acc.img_b64.is_empty() {
+        fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No image data found in response. The model may have returned text only.",
+        }
+    }
+    let img_bytes = gemini_core.decode_base64(acc.img_b64)?
+    let token_count: u64 = match resp.get_view("usageMetadata") {
+        .Some(u) => match u.get_view("totalTokenCount") { .Some(tc) => tc.as_u64() ?? 0u64, .None => 0u64 },
+        .None => 0u64,
+    }
+    let response_text: Option<str> = if acc.text_parts.is_empty() { Option.None } else { Option.Some(join_strs(acc.text_parts, " ")) }
+    let grounding: Option<GroundingMetadata> = if include_grounding { extract_grounding(cand) } else { Option.None }
+    ExtractedImage {
+        image_bytes: img_bytes,
+        mime_type: acc.img_mime,
+        token_count: token_count,
+        estimated_cost_usd: estimate_token_cost(model, token_count),
+        response_text: response_text,
+        thought_count: acc.thought_count,
+        thought_signature: acc.thought_sig,
+        finish_reason: finish_reason,
+        grounding: grounding,
+    }
+}
+
+priv fn push_grounding_chunk_json(mut b: std.bytes.Bytes, c: GroundingChunk) {
+    b.push_str("{")
+    let cw = false
+    if !c.uri.is_empty() {
+        b.push_str("\"uri\":")
+        gemini_core.push_json_str(mut b, c.uri)
+        cw = true
+    }
+    if !c.title.is_empty() {
+        if cw { b.push_str(",") }
+        b.push_str("\"title\":")
+        gemini_core.push_json_str(mut b, c.title)
+        cw = true
+    }
+    if !c.image_uri.is_empty() {
+        if cw { b.push_str(",") }
+        b.push_str("\"image_uri\":")
+        gemini_core.push_json_str(mut b, c.image_uri)
+    }
+    b.push_str("}")
+}
+
+pub fn push_grounding_json(mut b: std.bytes.Bytes, g: GroundingMetadata) {
+    b.push_str("{")
+    let wrote = false
+    if g.search_entry_point is .Some(ep) {
+        b.push_str("\"search_entry_point\":")
+        gemini_core.push_json_str(mut b, ep)
+        wrote = true
+    }
+    if !g.chunks.is_empty() {
+        if wrote { b.push_str(",") }
+        b.push_str("\"grounding_chunks\":[")
+        let i: u64 = 0u64
+        while i < g.chunks.len() {
+            if i > 0u64 { b.push_str(",") }
+            push_grounding_chunk_json(mut b, g.chunks[i])
+            i = i + 1u64
+        }
+        b.push_str("]")
+        wrote = true
+    }
+    if !g.image_search_queries.is_empty() {
+        if wrote { b.push_str(",") }
+        b.push_str("\"image_search_queries\":[")
+        let j: u64 = 0u64
+        while j < g.image_search_queries.len() {
+            if j > 0u64 { b.push_str(",") }
+            gemini_core.push_json_str(mut b, g.image_search_queries[j])
+            j = j + 1u64
+        }
+        b.push_str("]")
+    }
+    b.push_str("}")
+}
+
+pub fn parse_chat_session(json_text: str) -> ChatSession fails { gemini_core.GeminiError } {
+    let parsed = std.json.Value.parse(json_text) catch {
+        e => fail gemini_core.GeminiError { kind: .InvalidInput, message: "Invalid session JSON: ${e}" }
+    }
+    let model = json_opt_str(parsed, "model")
+    let ar = json_opt_str(parsed, "aspect_ratio")
+    let turns: Vec<ChatTurn> = []
+    if parsed.get_view("turns") is .Some(tv) {
+        let i: u64 = 0u64
+        while i < tv.len() {
+            if tv.at_view(i) is .Some(item) {
+                let turn_num = match item.get_view("turn") { .Some(n) => n.as_u64() ?? (i + 1u64), .None => i + 1u64 }
+                turns.push(ChatTurn {
+                    turn: turn_num,
+                    prompt: json_str_or(item, "prompt", ""),
+                    output_path: json_str_or(item, "output_path", ""),
+                    response_text: json_opt_str(item, "response_text"),
+                    thought_signature: json_opt_str(item, "thought_signature"),
+                    timestamp: json_str_or(item, "timestamp", ""),
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    ChatSession { turns: turns, model: model, aspect_ratio: ar }
+}
+
+pub fn serialize_chat_session(s: ChatSession) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"turns\":[")
+    let i: u64 = 0u64
+    while i < s.turns.len() {
+        if i > 0u64 { b.push_str(",") }
+        let t = s.turns[i]
+        b.push_str("{\"turn\":${t.turn},\"prompt\":")
+        gemini_core.push_json_str(mut b, t.prompt)
+        b.push_str(",\"output_path\":")
+        gemini_core.push_json_str(mut b, t.output_path)
+        if t.response_text is .Some(rt) {
+            b.push_str(",\"response_text\":")
+            gemini_core.push_json_str(mut b, rt)
+        }
+        if t.thought_signature is .Some(sig) {
+            b.push_str(",\"thought_signature\":")
+            gemini_core.push_json_str(mut b, sig)
+        }
+        b.push_str(",\"timestamp\":")
+        gemini_core.push_json_str(mut b, t.timestamp)
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("],\"model\":")
+    push_opt_str_json(mut b, s.model)
+    b.push_str(",\"aspect_ratio\":")
+    push_opt_str_json(mut b, s.aspect_ratio)
+    b.push_str("}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}

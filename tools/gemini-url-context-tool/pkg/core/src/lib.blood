@@ -1,0 +1,485 @@
+/// Pure core domain logic for Gemini URL Context: validation, payload building, metadata extraction, and formatting.
+namespace gemini_url_context_tool_core
+
+pub const APP_NAME: str = "gemini-url-context-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL: str = "gemini-2.5-flash"
+
+pub struct UrlContextError {
+    pub message: str
+}
+
+impl std.Show for UrlContextError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ExtractOptions {
+    pub verbose: bool = false
+    pub enable_search: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    pub text_only: bool = false
+    pub verbose: bool = false
+    pub search_enabled: bool = true
+}
+
+@derive(Eq)
+pub struct UrlMetadata {
+    pub retrieved_url: str
+    pub url_retrieval_status: str
+}
+
+@derive(Eq)
+pub struct GroundingChunk {
+    pub uri: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct GroundingSegment {
+    pub start_index: Option<u64> = .None
+    pub end_index: Option<u64> = .None
+    pub text: str = ""
+}
+
+@derive(Eq)
+pub struct GroundingSupport {
+    pub segment: GroundingSegment
+    pub grounding_chunk_indices: Vec<u64> = []
+}
+
+@derive(Eq)
+pub struct GroundingMetadata {
+    pub web_search_queries: Vec<str> = []
+    pub grounding_chunks: Vec<GroundingChunk> = []
+    pub grounding_supports: Vec<GroundingSupport> = []
+}
+
+pub fn GroundingMetadata.is_empty(m: GroundingMetadata) -> bool {
+    m.web_search_queries.is_empty() && m.grounding_chunks.is_empty() && m.grounding_supports.is_empty()
+}
+
+pub struct QueryResult {
+    pub response_text: str
+    pub url_context_metadata: Vec<UrlMetadata> = []
+    pub grounding_metadata: Option<GroundingMetadata> = .None
+}
+
+pub fn version_line() -> str {
+    "${APP_NAME}, version ${APP_VERSION}"
+}
+
+pub fn validate_prompt(prompt: Option<str>) -> str fails { UrlContextError } {
+    let raw = match prompt {
+        .Some(p) => p,
+        .None => fail UrlContextError {
+            message: "Prompt cannot be empty.\nProvide a prompt:\n  gemini-url-context-tool query 'your prompt here'\nOr read from stdin:\n  echo 'your prompt' | gemini-url-context-tool query --stdin",
+        },
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail UrlContextError {
+            message: "Prompt cannot be empty.\nProvide a prompt:\n  gemini-url-context-tool query 'your prompt here'\nOr read from stdin:\n  echo 'your prompt' | gemini-url-context-tool query --stdin",
+        }
+    }
+    trimmed
+}
+
+pub fn validate_model(model: str) -> str fails { UrlContextError } {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        fail UrlContextError { message: "Model name cannot be empty (default: ${DEFAULT_MODEL})." }
+    }
+    if trimmed.contains("/") || trimmed.contains(" ") || trimmed.contains("\t") || trimmed.contains("\n") {
+        fail UrlContextError { message: "Invalid model name '${model}'." }
+    }
+    trimmed
+}
+
+pub fn build_generate_content_payload(prompt: str, enable_search: bool) -> str fails { UrlContextError } {
+    let valid_prompt = validate_prompt(.Some(prompt.clone()))?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":[{\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut out, valid_prompt)
+    out.push_str("}]}],\"tools\":[{\"url_context\":{}}")
+    if enable_search {
+        out.push_str(",{\"google_search\":{}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn get_str_opt(obj: std.json.Value, key: str) -> Option<str> {
+    let v = match obj.get_view(key) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match v.as_str() {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn get_str_either(obj: std.json.Value, k1: str, k2: str) -> Option<str> {
+    match get_str_opt(obj, k1) {
+        .Some(s) => Option.Some(s),
+        .None => get_str_opt(obj, k2),
+    }
+}
+
+priv fn get_u64_either(obj: std.json.Value, k1: str, k2: str) -> Option<u64> {
+    if obj.get_view(k1) is .Some(v) {
+        if v.as_u64() is .Some(n) { return Option.Some(n) }
+    }
+    if obj.get_view(k2) is .Some(v) {
+        return v.as_u64()
+    }
+    Option.None
+}
+
+priv fn extract_response_text(cand0: std.json.Value) -> str {
+    let content = match cand0.get_view("content") {
+        .Some(c) => c,
+        .None => return "",
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p,
+        .None => return "",
+    }
+    if !parts.is_array() { return "" }
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            if get_str_opt(part, "text") is .Some(s) {
+                out.push(s)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_url_metadata(cand0: std.json.Value) -> Vec<UrlMetadata> {
+    let ucm = match cand0.get_view("urlContextMetadata") {
+        .Some(m) => m,
+        .None => match cand0.get_view("url_context_metadata") {
+            .Some(m) => m,
+            .None => return [],
+        },
+    }
+    let arr = match ucm.get_view("urlMetadata") {
+        .Some(a) => a,
+        .None => match ucm.get_view("url_metadata") {
+            .Some(a) => a,
+            .None => return [],
+        },
+    }
+    if !arr.is_array() { return [] }
+    let out: Vec<UrlMetadata> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            out.push(UrlMetadata {
+                retrieved_url: get_str_either(item, "retrievedUrl", "retrieved_url") ?? "",
+                url_retrieval_status: get_str_either(item, "urlRetrievalStatus", "url_retrieval_status") ?? "UNKNOWN",
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_search_queries(gm: std.json.Value) -> Vec<str> {
+    let arr = match gm.get_view("webSearchQueries") {
+        .Some(a) => a,
+        .None => match gm.get_view("web_search_queries") {
+            .Some(a) => a,
+            .None => return [],
+        },
+    }
+    if !arr.is_array() { return [] }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_grounding_chunk(chunk: std.json.Value) -> Option<GroundingChunk> {
+    if chunk.get_view("web") is .Some(web) {
+        if web.is_object() {
+            return Option.Some(GroundingChunk {
+                uri: get_str_opt(web, "uri"),
+                title: get_str_opt(web, "title"),
+            })
+        }
+    }
+    if chunk.get_view("uri") is .Some(_) {
+        return Option.Some(GroundingChunk {
+            uri: get_str_opt(chunk, "uri"),
+            title: get_str_opt(chunk, "title"),
+        })
+    }
+    Option.None
+}
+
+priv fn extract_grounding_chunks(gm: std.json.Value) -> Vec<GroundingChunk> {
+    let arr = match gm.get_view("groundingChunks") {
+        .Some(a) => a,
+        .None => match gm.get_view("grounding_chunks") {
+            .Some(a) => a,
+            .None => return [],
+        },
+    }
+    if !arr.is_array() { return [] }
+    let out: Vec<GroundingChunk> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(chunk) {
+            if parse_grounding_chunk(chunk) is .Some(parsed) {
+                out.push(parsed)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_u64_array(arr: std.json.Value) -> Vec<u64> {
+    if !arr.is_array() { return [] }
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                out.push(n)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_grounding_support(sup: std.json.Value) -> Option<GroundingSupport> {
+    let seg = match sup.get_view("segment") {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    if !seg.is_object() { return Option.None }
+    let indices = match sup.get_view("groundingChunkIndices") {
+        .Some(a) => parse_u64_array(a),
+        .None => match sup.get_view("grounding_chunk_indices") {
+            .Some(a) => parse_u64_array(a),
+            .None => [],
+        },
+    }
+    Option.Some(GroundingSupport {
+        segment: GroundingSegment {
+            start_index: get_u64_either(seg, "startIndex", "start_index"),
+            end_index: get_u64_either(seg, "endIndex", "end_index"),
+            text: get_str_opt(seg, "text") ?? "",
+        },
+        grounding_chunk_indices: indices,
+    })
+}
+
+priv fn extract_grounding_supports(gm: std.json.Value) -> Vec<GroundingSupport> {
+    let arr = match gm.get_view("groundingSupports") {
+        .Some(a) => a,
+        .None => match gm.get_view("grounding_supports") {
+            .Some(a) => a,
+            .None => return [],
+        },
+    }
+    if !arr.is_array() { return [] }
+    let out: Vec<GroundingSupport> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(sup) {
+            if parse_grounding_support(sup) is .Some(parsed) {
+                out.push(parsed)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_grounding_metadata(cand0: std.json.Value) -> Option<GroundingMetadata> {
+    let gm = match cand0.get_view("groundingMetadata") {
+        .Some(m) => m,
+        .None => match cand0.get_view("grounding_metadata") {
+            .Some(m) => m,
+            .None => return .None,
+        },
+    }
+    if !gm.is_object() { return .None }
+    let meta = GroundingMetadata {
+        web_search_queries: extract_search_queries(gm),
+        grounding_chunks: extract_grounding_chunks(gm),
+        grounding_supports: extract_grounding_supports(gm),
+    }
+    if meta.is_empty() { return .None }
+    .Some(meta)
+}
+
+pub fn extract_query_result(response: std.json.Value, options: ExtractOptions) -> QueryResult {
+    let cands = match response.get_view("candidates") {
+        .Some(c) => c,
+        .None => return QueryResult { response_text: "" },
+    }
+    if !cands.is_array() || cands.len() == 0u64 {
+        return QueryResult { response_text: "" }
+    }
+    let cand0 = match cands.at_view(0u64) {
+        .Some(c) => c,
+        .None => return QueryResult { response_text: "" },
+    }
+    let text = extract_response_text(cand0)
+    let urls = extract_url_metadata(cand0)
+    let grounding: Option<GroundingMetadata> = if options.verbose && options.enable_search {
+        extract_grounding_metadata(cand0)
+    } else {
+        Option.None
+    }
+    QueryResult {
+        response_text: text,
+        url_context_metadata: urls,
+        grounding_metadata: grounding,
+    }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => gemini_core.push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_str(std.text.show(n)),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(",") }
+        gemini_core.push_json_str(mut out, items[i])
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn push_chunks_json(mut out: std.bytes.Bytes, chunks: [GroundingChunk]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        if i > 0u64 { out.push_str(",") }
+        let c = chunks[i]
+        out.push_str("{\"uri\":")
+        push_opt_str(mut out, c.uri)
+        out.push_str(",\"title\":")
+        push_opt_str(mut out, c.title)
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn push_supports_json(mut out: std.bytes.Bytes, supports: [GroundingSupport]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < supports.len() {
+        if i > 0u64 { out.push_str(",") }
+        let s = supports[i]
+        out.push_str("{\"segment\":{\"start_index\":")
+        push_opt_u64(mut out, s.segment.start_index)
+        out.push_str(",\"end_index\":")
+        push_opt_u64(mut out, s.segment.end_index)
+        out.push_str(",\"text\":")
+        gemini_core.push_json_str(mut out, s.segment.text)
+        out.push_str("},\"grounding_chunk_indices\":[")
+        let j: u64 = 0u64
+        while j < s.grounding_chunk_indices.len() {
+            if j > 0u64 { out.push_str(",") }
+            out.push_str(std.text.show(s.grounding_chunk_indices[j]))
+            j = j + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn push_grounding_metadata_json(mut out: std.bytes.Bytes, gm: GroundingMetadata) {
+    out.push_str("{")
+    let wrote_field = false
+    if !gm.web_search_queries.is_empty() {
+        out.push_str("\"web_search_queries\":")
+        push_str_array(mut out, gm.web_search_queries)
+        wrote_field = true
+    }
+    if !gm.grounding_chunks.is_empty() {
+        if wrote_field { out.push_str(",") }
+        out.push_str("\"grounding_chunks\":")
+        push_chunks_json(mut out, gm.grounding_chunks)
+        wrote_field = true
+    }
+    if !gm.grounding_supports.is_empty() {
+        if wrote_field { out.push_str(",") }
+        out.push_str("\"grounding_supports\":")
+        push_supports_json(mut out, gm.grounding_supports)
+    }
+    out.push_str("}")
+}
+
+pub fn format_output(result: QueryResult, options: FormatOptions) -> str {
+    if options.text_only {
+        return result.response_text.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"response_text\":")
+    gemini_core.push_json_str(mut out, result.response_text)
+    if !result.url_context_metadata.is_empty() {
+        out.push_str(",\"url_context_metadata\":[")
+        let i: u64 = 0u64
+        while i < result.url_context_metadata.len() {
+            if i > 0u64 { out.push_str(",") }
+            let m = result.url_context_metadata[i]
+            out.push_str("{\"retrieved_url\":")
+            gemini_core.push_json_str(mut out, m.retrieved_url)
+            out.push_str(",\"url_retrieval_status\":")
+            gemini_core.push_json_str(mut out, m.url_retrieval_status)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]")
+    }
+    if options.verbose && options.search_enabled {
+        if result.grounding_metadata is .Some(gm) {
+            if !gm.is_empty() {
+                out.push_str(",\"grounding_metadata\":")
+                push_grounding_metadata_json(mut out, gm)
+            }
+        }
+    }
+    out.push_str("}")
+    let compact = out.to_str() ?? "{}"
+    gemini_core.dump_json_pretty(compact)
+}

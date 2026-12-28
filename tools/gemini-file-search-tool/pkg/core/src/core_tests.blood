@@ -1,0 +1,142 @@
+/// Unit tests for pure core logic (zero I/O, zero unsafe).
+namespace gemini_file_search_tool_core
+
+test "model aliases and thinking level validation" {
+    assert resolve_model("flash") == "gemini-2.5-flash"
+    assert resolve_model("PRO") == "gemini-2.5-pro"
+    assert resolve_model("3-flash") == "gemini-3-flash-preview"
+    assert resolve_model("3-pro") == "gemini-3.1-pro-preview"
+    assert resolve_model("3.8-flash") == "gemini-3.8-flash"
+    assert resolve_model("gemini-2.5-flash") == "gemini-2.5-flash"
+    assert is_gemini3_model("gemini-3.8-flash")
+    assert !is_gemini3_model("gemini-2.5-flash")
+    assert validate_thinking_level("low")? == "LOW"
+    assert validate_thinking_level("HIGH")? == "HIGH"
+}
+
+test "cost estimation and decimal formatting avoid scientific notation" {
+    let usage = UsageMetadata {
+        prompt_tokens: 150u64,
+        candidates_tokens: 320u64,
+        total_tokens: 470u64,
+        present: true,
+    }
+    let cost = estimate_cost(usage, "gemini-2.5-flash")?
+    assert cost.is_some()
+    if cost is .Some(c) {
+        assert format_decimal_8(c.input_cost_usd) == "0.00001125"
+        assert format_decimal_8(c.output_cost_usd) == "0.000096"
+        assert format_decimal_8(c.total_cost_usd) == "0.00010725"
+    }
+    assert format_size_human(512u64) == "512 bytes"
+    assert format_size_human(2048u64) == "2.00 KB"
+    assert format_size_human(2u64 * 1024u64 * 1024u64) == "2.00 MB"
+}
+
+test "store name resolution and cache filename" {
+    let stores = [
+        StoreInfo { name: "fileSearchStores/research-abc123", display_name: "research-papers" }
+        StoreInfo { name: "fileSearchStores/aws-apk-docs-xyz789", display_name: "AWS Docs" }
+    ]
+    assert resolve_store_from_list("fileSearchStores/exact", stores)? == "fileSearchStores/exact"
+    assert resolve_store_from_list("research-papers", stores)? == "fileSearchStores/research-abc123"
+    assert resolve_store_from_list("aws-apk-docs", stores)? == "fileSearchStores/aws-apk-docs-xyz789"
+    assert resolve_store_from_list("obsidian-9vy4hvvsiddm", stores)? == "fileSearchStores/obsidian-9vy4hvvsiddm"
+    assert store_name_to_cache_filename("fileSearchStores/obsidian-abc") == "fileSearchStores__obsidian-abc.json"
+}
+
+test "payload builders match Gemini File Search wire format" {
+    let meta = build_upload_metadata_payload(UploadMetaConfig {
+        display_name: "/tmp/doc.md",
+        mime_type: "text/markdown",
+        title: .Some("Important"),
+        url: .Some("https://example.com"),
+        max_tokens: 300u64,
+        max_overlap: 25u64,
+    })
+    let parsed_meta = std.json.Value.parse(meta)?
+    assert parsed_meta.get("displayName")?.as_str() == .Some("/tmp/doc.md")
+    assert parsed_meta.get("mimeType")?.as_str() == .Some("text/markdown")
+    assert parsed_meta.get("chunkingConfig")?.get("whiteSpaceConfig")?.get("maxTokensPerChunk")?.as_u64() == .Some(300u64)
+    assert parsed_meta.get("customMetadata")?.len() == 2u64
+
+    let q = build_query_payload(
+        "fileSearchStores/s1",
+        "How does auth work?",
+        "gemini-3.8-flash",
+        .Some("author=Graves"),
+        .Some("low"),
+    )?
+    let pq = std.json.Value.parse(q)?
+    assert pq.get("tools")?.at(0u64)?.get("fileSearch")?.get("metadataFilter")?.as_str() == .Some("author=Graves")
+    assert pq.get("generationConfig")?.get("thinkingConfig")?.get("thinkingLevel")?.as_str() == .Some("LOW")
+}
+
+test "query response parser extracts text usage and grounding chunks" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Answer part 1. "},{"text":"Part 2."}]},"groundingMetadata":{"groundingChunks":[{"retrievedContext":{"title":"doc.md","text":"snippet"},"score":0.91}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50,"totalTokenCount":150}}"#
+    let val = std.json.Value.parse(raw)?
+    let resp = parse_query_response(val, true)
+    assert resp.response_text == "Answer part 1. Part 2."
+    assert resp.usage.prompt_tokens == 100u64
+    assert resp.usage.total_tokens == 150u64
+    assert resp.has_grounding
+    assert resp.grounding_chunks.len() == 1u64
+    assert resp.grounding_chunks[0u64].title == .Some("doc.md")
+}
+
+test "mime detection file validation globbing and gitignore" {
+    assert detect_mime_type("/proj/Dockerfile.prod") == "text/plain"
+    assert detect_mime_type("Cargo.toml") == "text/toml"
+    assert detect_mime_type("app.blood") == "text/plain"
+    assert detect_mime_type("paper.pdf") == "application/pdf"
+
+    let empty_v = validate_file_bytes("empty.txt", [], false)
+    assert !empty_v.ok && empty_v.skipped_empty
+
+    let b64_doc = "hello data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let b64_v = validate_file_bytes("img.md", std.bytes.of_str(b64_doc), false)
+    assert !b64_v.ok && !b64_v.skipped_empty
+    assert validate_file_bytes("img.md", std.bytes.of_str(b64_doc), true).ok
+
+    assert glob_match_path("src/**/*.py", "src/a/b/main.py")
+    assert glob_match_path("*.md", "README.md")
+    assert !glob_match_path("*.md", "docs/README.md")
+
+    let gi = parse_gitignore_text("# comment\n*.log\nsecret/\n")
+    assert should_skip_path("/p/debug.log", "debug.log", gi)
+    assert should_skip_path("/p/secret/keys.txt", "secret/keys.txt", gi)
+    assert should_skip_path("/p/__pycache__/x.py", "__pycache__/x.py", gi)
+    assert !should_skip_path("/p/src/main.py", "src/main.py", gi)
+}
+
+test "cache json roundtrip stats and report filtering" {
+    let entries: Vec<CacheEntry> = []
+    upsert_cache_entry(mut entries, CacheEntry {
+        file_path: "/a/done.md",
+        remote_id: .Some("fileSearchStores/s1/documents/d1"),
+        hash: "abc123",
+        mtime: 1700000000.5,
+        has_mtime: true,
+        last_uploaded: "2026-01-01T00:00:00Z",
+    })
+    upsert_cache_entry(mut entries, CacheEntry {
+        file_path: "/a/pending.md",
+        op_name: .Some("operations/op1"),
+        op_done: false,
+        hash: "def456",
+        mtime: 1700000001.0,
+        has_mtime: true,
+        last_uploaded: "2026-01-01T00:00:01Z",
+    })
+    let text = serialize_cache_json(entries)
+    let loaded = parse_cache_json(text)
+    assert loaded.len() == 2u64
+    let stats = compute_cache_stats(loaded)
+    assert stats.total_files == 2u64
+    assert stats.completed == 1u64
+    assert stats.pending_operations == 1u64
+    assert filter_cache_entries(loaded, CacheReportFilter {}).len() == 1u64
+    assert filter_cache_entries(loaded, CacheReportFilter { show_all: true }).len() == 2u64
+    let prompt = build_enhancement_prompt("code-rag", "how auth works")?
+    assert prompt.contains("how auth works")
+}

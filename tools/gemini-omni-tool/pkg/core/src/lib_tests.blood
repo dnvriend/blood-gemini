@@ -1,0 +1,130 @@
+/// Unit tests for pure Gemini Omni core logic (caps: []).
+namespace gemini_omni_tool_core
+
+test "version_line and enum parsing" {
+    assert version_line() == "gemini-omni-tool version 0.1.0"
+    assert AspectRatio.parse("16:9")? == .Landscape
+    assert AspectRatio.parse("9:16")? == .Portrait
+    assert Resolution.parse("360p")? == .R360p
+    assert Resolution.parse("720p")? == .R720p
+    assert Resolution.parse("1080P")? == .R1080p
+    assert Resolution.parse("4K")? == .R4k
+    assert VideoTask.parse("text_to_video")? == .TextToVideo
+    assert VideoTask.parse("image_to_video")? == .ImageToVideo
+    assert VideoTask.parse("reference_to_video")? == .ReferenceToVideo
+    assert VideoTask.parse("edit")? == .Edit
+    assert VideoTask.parse("extend")? == .Extend
+    assert delivery_for_resolution(.None) == .None
+    assert delivery_for_resolution(.Some(.R360p)) == .None
+    assert delivery_for_resolution(.Some(.R720p)) == .None
+    assert delivery_for_resolution(.Some(.R1080p)) == .Some(.Uri)
+    assert delivery_for_resolution(.Some(.R4k)) == .Some(.Uri)
+}
+
+test "build_interaction_payload minimal and full options" {
+    let min_json = build_interaction_payload(InteractionRequest {
+        model: "gemini-omni-1.1-flash",
+        parts: [.Text { text: "hi" }],
+    })
+    assert min_json == r#"{"input":[{"text":"hi","type":"text"}],"model":"gemini-omni-1.1-flash"}"#
+
+    let full_json = build_interaction_payload(InteractionRequest {
+        model: "gemini-omni-1.1-flash",
+        parts: [
+            .InlineMedia { media_type: "image", data: "QUJD", mime_type: "image/png" },
+            .FileVideo { uri: "https://example/files/v1" },
+            .Text { text: "hi" },
+        ],
+        previous_interaction_id: .Some("v1_0"),
+        aspect_ratio: .Some(.Portrait),
+        resolution: .Some(.R4k),
+        delivery: .Some(.Uri),
+        task: .Some(.Extend),
+    })
+    let parsed = std.json.Value.parse(full_json)?
+    assert parsed.get("previous_interaction_id")? == std.json.Value.Str { value: "v1_0" }
+    let rf = parsed.get("response_format")?
+    assert rf.get("type")? == std.json.Value.Str { value: "video" }
+    assert rf.get("aspect_ratio")? == std.json.Value.Str { value: "9:16" }
+    assert rf.get("resolution")? == std.json.Value.Str { value: "4k" }
+    assert rf.get("delivery")? == std.json.Value.Str { value: "uri" }
+    let gc = parsed.get("generation_config")?
+    let vc = gc.get("video_config")?
+    assert vc.get("task")? == std.json.Value.Str { value: "extend" }
+}
+
+test "extract video bytes, uri, summary, and missing error" {
+    let b64 = gemini_core.encode_base64(std.bytes.of_str("fake-mp4-bytes"))
+    let inline_resp = std.json.Value.parse(
+        "{\"id\":\"v1_1\",\"status\":\"completed\",\"model\":\"gemini-omni-1.1-flash\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"video\",\"mime_type\":\"video/mp4\",\"data\":\"${b64}\"}]}]}"
+    )?
+    assert interaction_summary(inline_resp) == "id=v1_1 status=completed model=gemini-omni-1.1-flash"
+    let decoded = extract_video_bytes(inline_resp)?
+    assert (std.text.from_utf8_slice(decoded) ?? "") == "fake-mp4-bytes"
+
+    let uri_resp = std.json.Value.parse(
+        r#"{"id":"v1_2","status":"completed","model":"gemini-omni-1.2-flash","steps":[{"type":"model_output","content":[{"type":"video","uri":"https://example/files/abc:download?alt=media"}]}]}"#
+    )?
+    assert extract_video_uri(uri_resp)? == "https://example/files/abc:download?alt=media"
+
+    let empty_resp = std.json.Value.parse(r#"{"steps":[],"id":"v1"}"#)?
+    let missing_ok = try {
+        let _ = extract_video_from_steps(empty_resp)?
+        false
+    } catch {
+        e => e.message.contains("No video")
+    }
+    assert missing_ok
+}
+
+test "file_id_from_uri, file_state_from_value, and mime types" {
+    assert file_id_from_uri("https://host/v1beta/files/abc-1:download?alt=media") == "abc-1"
+    assert file_id_from_uri("files/abc-2") == "abc-2"
+    assert file_id_from_uri("abc-3/") == "abc-3"
+
+    let d1 = std.json.Value.parse(r#"{"state":"active","name":"files/abc"}"#)?
+    assert file_state_from_value(d1) == "ACTIVE"
+    let d2 = std.json.Value.parse(r#"{"file":{"state":"processing"}}"#)?
+    assert file_state_from_value(d2) == "PROCESSING"
+
+    assert omni_mime_type_for("photo.PNG")? == "image/png"
+    assert omni_mime_type_for("clip.mov")? == "video/quicktime"
+    assert omni_mime_type_for("clip.3gpp")? == "video/3gpp"
+    assert is_video_path("clip.mp4")
+    assert !is_video_path("photo.jpg")
+}
+
+test "pricing calculations and text formatting match Python parity" {
+    let est8 = compute_cost_estimate(8.0, .R720p, 0u64, 0.0, 0.0)
+    let txt8 = format_cost_text(est8)
+    assert txt8 == "video output: 8s @ 720p (5792 tokens/s) = $0.8109\ninput media: 0 image(s), 0s audio, 0s video = $0.0000\ntotal: $0.8109"
+
+    let est_custom = compute_cost_estimate(10.0, .R4k, 2u64, 5.0, 3.0)
+    let txt_custom = format_cost_text(est_custom)
+    assert txt_custom == "video output: 10s @ 4k (17376 tokens/s) = $3.0408\ninput media: 2 image(s), 5s audio, 3s video = $0.0297\ntotal: $3.0705"
+
+    let rates = format_rates_text()
+    assert rates.contains("   360p    1931 tokens/s  ($0.0338/s, $0.34 per 10s)")
+    assert rates.contains("   720p    5792 tokens/s  ($0.1014/s, $1.01 per 10s)")
+    assert rates.contains("  1080p    8688 tokens/s  ($0.1520/s, $1.52 per 10s)")
+    assert rates.contains("     4k   17376 tokens/s  ($0.3041/s, $3.04 per 10s)")
+
+    let rates_j = std.json.Value.parse(format_rates_json())?
+    assert rates_j.get("video_resolutions")?.len() == 4u64
+    let cost_j = std.json.Value.parse(format_cost_json(est8))?
+    assert cost_j.get("resolution")? == std.json.Value.Str { value: "720p" }
+}
+
+test "completion scripts for supported shells" {
+    assert completion_script("bash")?.contains("complete -o default")
+    assert completion_script("zsh")?.contains("#compdef gemini-omni-tool")
+    assert completion_script("fish")?.contains("complete -c gemini-omni-tool")
+    assert completion_script("pwsh")?.contains("Register-ArgumentCompleter")
+    let bad = try {
+        let _ = completion_script("csh")?
+        false
+    } catch {
+        e => e.message.contains("Unsupported shell")
+    }
+    assert bad
+}

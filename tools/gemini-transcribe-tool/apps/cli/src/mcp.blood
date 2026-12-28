@@ -1,0 +1,158 @@
+/// Native stdio MCP server for gemini-transcribe-tool with warm HTTP/TLS pooling.
+namespace gemini_transcribe_tool_cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTranscribeArgs {
+    audio: str
+    language_codes: Vec<str> = []
+    vocabulary: Vec<str> = []
+    mode: str = "verbatim"
+    diarization: bool = true
+    timestamps: bool = false
+    format: str = "text"
+    output: str = ""
+    model: str = "gemini-3.5-transcribe"
+    max_chunk_minutes: f64 = 0.0
+    overlap_seconds: f64 = 30.0
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDryRunArgs {
+    audio: str
+    mode: str = "verbatim"
+    diarization: bool = true
+    timestamps: bool = false
+    max_chunk_minutes: f64 = 0.0
+    overlap_seconds: f64 = 30.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+const MCP_TRANSCRIBE_SCHEMA: str = r#"{"type":"object","properties":{"audio":{"type":"string","description":"Path to audio/video file (m4a, mp3, wav, flac, ogg, opus, aac, webm, mp4, mov, mkv)."},"language_codes":{"type":"array","items":{"type":"string"},"description":"Optional BCP-47 language hints (e.g. ['nl-NL'])."},"vocabulary":{"type":"array","items":{"type":"string"},"description":"Optional custom vocabulary terms (max 1000)."},"mode":{"type":"string","description":"verbatim (default) or smart."},"diarization":{"type":"boolean","description":"Speaker diarization (verbatim only, default true)."},"timestamps":{"type":"boolean","description":"Word-level timestamps (verbatim only, default false)."},"format":{"type":"string","description":"text (default), json, srt, vtt, or markdown."},"output":{"type":"string","description":"Optional path to write the rendered transcript."},"model":{"type":"string","description":"Model id (default gemini-3.5-transcribe)."},"max_chunk_minutes":{"type":"number","description":"Optional max chunk duration in minutes (0 = auto 58/28 min)."},"overlap_seconds":{"type":"number","description":"Overlap between chunks in seconds (default 30.0)."},"dry_run":{"type":"boolean","description":"If true, return chunk plan and estimated cost without calling the API."}},"required":["audio"],"additionalProperties":false}"#
+
+const MCP_DRY_RUN_SCHEMA: str = r#"{"type":"object","properties":{"audio":{"type":"string","description":"Path to audio/video file."},"mode":{"type":"string","description":"verbatim (default) or smart."},"diarization":{"type":"boolean","description":"Default true."},"timestamps":{"type":"boolean","description":"Default false."},"max_chunk_minutes":{"type":"number","description":"0 = auto 58/28 min."},"overlap_seconds":{"type":"number","description":"Default 30.0."}},"required":["audio"],"additionalProperties":false}"#
+
+const MCP_EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+pub fn serve_mcp() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new(
+                    "transcribe_audio",
+                    "Transcribe an audio/video file using Gemini 3.5 Transcribe (Interactions + Files API) over a warm HTTP/TLS pool, with auto-chunking, speaker diarization, timestamps, and text/json/srt/vtt/markdown output.",
+                    mcp.Schema.parse(MCP_TRANSCRIBE_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "transcribe_dry_run",
+                    "Probe audio duration and return the chunking plan and estimated input cost without calling the Gemini API.",
+                    mcp.Schema.parse(MCP_DRY_RUN_SCHEMA)?,
+                )
+                mcp.Tool.new(
+                    "list_languages",
+                    "List all 82 BCP-47 language codes supported by Gemini 3.5 Transcribe.",
+                    mcp.Schema.parse(MCP_EMPTY_SCHEMA)?,
+                )
+            ]
+        })?
+        let config = mcp.Session.Config.new(
+            gemini_transcribe_tool_core.APP_NAME.clone(),
+            gemini_transcribe_tool_core.APP_VERSION.clone(),
+        )
+        config.instructions = .Some("Native Blood Gemini 3.5 Transcribe server over a warm TLS pool. Call transcribe_dry_run first for long recordings to inspect chunking & cost; use output=<path> on transcribe_audio for large transcripts to keep responses compact.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { code: 1u8, message: message }
+        mcp.stdio.Error { message, .. } => fail CliError { code: 1u8, message: message }
+    }
+}
+
+priv fn mcp_flags_from_transcribe(move a: McpTranscribeArgs) -> TranscribeFlags fails { CliError } {
+    let mode = gemini_transcribe_tool_core.parse_mode(a.mode) catch {
+        e => fail CliError { code: 2u8, message: e.message }
+    }
+    let fmt = gemini_transcribe_tool_core.parse_output_format(a.format) catch {
+        e => fail CliError { code: 2u8, message: e.message }
+    }
+    let out_opt: Option<str> = if a.output.is_empty() { .None } else { .Some(a.output.clone()) }
+    let mcm_opt: Option<f64> = if a.max_chunk_minutes > 0.0 { .Some(a.max_chunk_minutes) } else { .None }
+    TranscribeFlags {
+        audio: a.audio,
+        languages: a.language_codes,
+        vocabulary: a.vocabulary,
+        mode: mode,
+        diarization: a.diarization,
+        timestamps: a.timestamps,
+        format: fmt,
+        output: out_opt,
+        model: a.model,
+        max_chunk_minutes: mcm_opt,
+        overlap_seconds: a.overlap_seconds,
+        dry_run: a.dry_run,
+        json_output: true,
+    }
+}
+
+priv fn handle_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        match call.name {
+            "transcribe_audio" => {
+                let a = call.decode<McpTranscribeArgs>()?
+                let out_path = a.output.clone()
+                let fmt_name = a.format.clone()
+                let flags = mcp_flags_from_transcribe(move a)?
+                if flags.dry_run {
+                    let dry = run_dry_run(flags)?
+                    return mcp.Tool.Result.text(dry.stdout)
+                }
+                let summary = execute_transcription(flags)?
+                let dur_s = gemini_core.format_fixed(summary.duration, 3u64)
+                let body = if !out_path.is_empty() {
+                    "{\"ok\":true,\"output\":${gemini_core.json_quote(out_path)},\"format\":${gemini_core.json_quote(fmt_name)},\"duration_seconds\":${dur_s},\"chunks\":${summary.chunk_count},\"words_count\":${summary.words.len()},\"characters\":${summary.text.len()},\"cost\":${gemini_transcribe_tool_core.cost_to_json(summary.cost)}}"
+                } else {
+                    "{\"ok\":true,\"format\":${gemini_core.json_quote(fmt_name)},\"duration_seconds\":${dur_s},\"chunks\":${summary.chunk_count},\"words_count\":${summary.words.len()},\"rendered\":${gemini_core.json_quote(summary.rendered)},\"text\":${gemini_core.json_quote(summary.text)},\"cost\":${gemini_transcribe_tool_core.cost_to_json(summary.cost)}}"
+                }
+                mcp.Tool.Result.text(gemini_core.dump_json_pretty(body))
+            }
+            "transcribe_dry_run" => {
+                let a = call.decode<McpDryRunArgs>()?
+                let mode = gemini_transcribe_tool_core.parse_mode(a.mode) catch {
+                    e => fail CliError { code: 2u8, message: e.message }
+                }
+                let mcm_opt: Option<f64> = if a.max_chunk_minutes > 0.0 { .Some(a.max_chunk_minutes) } else { .None }
+                let flags = TranscribeFlags {
+                    audio: a.audio,
+                    mode: mode,
+                    diarization: a.diarization,
+                    timestamps: a.timestamps,
+                    max_chunk_minutes: mcm_opt,
+                    overlap_seconds: a.overlap_seconds,
+                    dry_run: true,
+                    json_output: true,
+                }
+                let dry = run_dry_run(flags)?
+                mcp.Tool.Result.text(dry.stdout)
+            }
+            "list_languages" => {
+                let _ = call.decode<McpEmptyArgs>()?
+                mcp.Tool.Result.text(cmd_list_languages(["--json"]).stdout.clone())
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

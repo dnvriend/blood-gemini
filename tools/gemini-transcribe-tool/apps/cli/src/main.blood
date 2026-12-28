@@ -1,0 +1,82 @@
+/// CLI entrypoint for gemini-transcribe-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_transcribe_tool_cli
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let verbose: u8 = 0u8
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--version" || a == "version" {
+            return CmdOutcome { stdout: gemini_transcribe_tool_core.version_line() }
+        }
+        if a == "--help" || a == "-h" || a == "help" {
+            return CmdOutcome { stdout: root_help_text() }
+        }
+        if a == "-v" || a == "--verbose" {
+            verbose = verbose + 1u8
+            idx = idx + 1u64
+            continue
+        }
+        if a == "-vv" {
+            verbose = verbose + 2u8
+            idx = idx + 1u64
+            continue
+        }
+        if a == "-vvv" {
+            verbose = verbose + 3u8
+            idx = idx + 1u64
+            continue
+        }
+        if a == "--telemetry" {
+            idx = idx + 1u64
+            continue
+        }
+        break
+    }
+
+    if idx >= args.len() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+
+    let cmd = args[idx]
+    let rest = args[(idx + 1u64)..args.len()]
+    if cmd == "transcribe" { return cmd_transcribe(rest, verbose)? }
+    if cmd == "completion" { return cmd_completion(rest)? }
+    if cmd == "list-languages" { return cmd_list_languages(rest) }
+    if cmd == "guide" { return CmdOutcome { stdout: guide_text() } }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError {
+        code: 2u8,
+        message: "unknown command '${cmd}' (run 'gemini-transcribe-tool --help' or 'gemini-transcribe-tool guide')",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            0u8
+        } catch {
+            CliError { code, message } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                }
+                code
+            }
+        }
+    }
+}

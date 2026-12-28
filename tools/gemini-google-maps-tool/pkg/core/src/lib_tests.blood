@@ -1,0 +1,129 @@
+namespace gemini_google_maps_tool_core
+
+test "version_line matches parity version" {
+    assert version_line() == "gemini-google-maps-tool, version 0.1.0"
+}
+
+test "parse_lat_lon valid coordinates and boundaries" {
+    let sf = parse_lat_lon("37.78193,-122.40476")?
+    assert sf.latitude == 37.78193
+    assert sf.longitude == -122.40476
+
+    let spaced = parse_lat_lon(" 52.37 , 4.89 ")?
+    assert spaced.latitude == 52.37
+    assert spaced.longitude == 4.89
+
+    let min_b = parse_lat_lon("-90,-180")?
+    assert min_b.latitude == -90.0
+    assert min_b.longitude == -180.0
+
+    let max_b = parse_lat_lon("90,180")?
+    assert max_b.latitude == 90.0
+    assert max_b.longitude == 180.0
+}
+
+test "parse_lat_lon rejects invalid inputs" {
+    let bad_sep = try { let _ = parse_lat_lon("52.37 4.89")?; false } catch { MapsError { message } => message.contains("Invalid lat-lon format") }
+    assert bad_sep
+
+    let bad_num = try { let _ = parse_lat_lon("abc,4.89")?; false } catch { MapsError { message } => message.contains("Could not parse coordinates") }
+    assert bad_num
+
+    let bad_lat = try { let _ = parse_lat_lon("91.5,4.89")?; false } catch { MapsError { message } => message.contains("Invalid latitude") }
+    assert bad_lat
+
+    let bad_lon = try { let _ = parse_lat_lon("52.37,-181.0")?; false } catch { MapsError { message } => message.contains("Invalid longitude") }
+    assert bad_lon
+}
+
+test "resolve_model handles aliases and full IDs case-insensitively" {
+    assert resolve_model("flash-lite")? == "gemini-3.5-flash-lite"
+    assert resolve_model("FLASH")? == "gemini-2.5-flash"
+    assert resolve_model("flash-3.8")? == "gemini-3.8-flash"
+    assert resolve_model("flash-lite-2.5")? == "gemini-2.5-flash-lite"
+    assert resolve_model("gemini-2.5-flash")? == "gemini-2.5-flash"
+    assert resolve_model("gemini-3.5-flash-lite")? == "gemini-3.5-flash-lite"
+
+    let bad = try { let _ = resolve_model("gpt-4")?; false } catch { MapsError { message } => message.contains("Invalid model") }
+    assert bad
+}
+
+test "build_maps_payload basic, with latLng, and with enableWidget" {
+    let basic = build_maps_payload(MapsRequest { query: "Coffee in Amsterdam" })?
+    let v1 = std.json.Value.parse(basic)?
+    assert v1.get_view("toolConfig") is .None
+    assert basic.contains("\"googleMaps\":{}")
+    assert basic.contains("Coffee in Amsterdam")
+
+    let located = build_maps_payload(MapsRequest {
+        query: "Italian restaurants nearby",
+        lat_lon: .Some(LatLng { latitude: 52.37, longitude: 4.89 }),
+        enable_widget: true,
+    })?
+    let v2 = std.json.Value.parse(located)?
+    assert !(v2.get_view("toolConfig") is .None)
+    assert located.contains("\"enableWidget\":true")
+    assert located.contains("\"latitude\":52.37")
+    assert located.contains("\"longitude\":4.89")
+
+    let empty_err = try { let _ = build_maps_payload(MapsRequest { query: "   " })?; false } catch { MapsError { message } => message.contains("cannot be empty") }
+    assert empty_err
+}
+
+test "extract_maps_result parses text, chunks, supports, and widget token" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Try "},{"text":"Lot61 Coffee Roasters."}]},"groundingMetadata":{"groundingChunks":[{"maps":{"title":"Lot61 Coffee Roasters","uri":"https://maps.google.com/?cid=123","placeId":"places/ChIJabc"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":26,"text":"Try Lot61 Coffee Roasters."},"groundingChunkIndices":[0]}],"googleMapsWidgetContextToken":"widgetcontent/tok123"}}]}"#
+    let parsed = std.json.Value.parse(raw)?
+
+    let quiet = extract_maps_result(parsed, false)?
+    assert quiet.response_text == "Try Lot61 Coffee Roasters."
+    assert quiet.grounding_metadata is .None
+
+    let full = extract_maps_result(parsed, true)?
+    assert full.response_text == "Try Lot61 Coffee Roasters."
+    assert full.grounding_metadata is .Some(_)
+    if full.grounding_metadata is .Some(meta) {
+        assert meta.grounding_chunks.len() == 1u64
+        assert (meta.grounding_chunks[0u64].title ?? "") == "Lot61 Coffee Roasters"
+        assert (meta.grounding_chunks[0u64].uri ?? "") == "https://maps.google.com/?cid=123"
+        assert (meta.grounding_chunks[0u64].place_id ?? "") == "places/ChIJabc"
+        assert meta.grounding_supports.len() == 1u64
+        assert meta.grounding_supports[0u64].grounding_chunk_indices.len() == 1u64
+        assert meta.grounding_supports[0u64].grounding_chunk_indices[0u64] == 0i64
+        assert (meta.google_maps_widget_context_token ?? "") == "widgetcontent/tok123"
+    }
+
+    let json_quiet = format_result_json(full, false)
+    assert json_quiet.contains("\"response_text\"")
+    assert !json_quiet.contains("\"grounding_metadata\"")
+
+    let json_full = format_result_json(full, true)
+    let jf = std.json.Value.parse(json_full)?
+    assert !(jf.get_view("grounding_metadata") is .None)
+    assert json_full.contains("\"place_id\": \"places/ChIJabc\"")
+    assert json_full.contains("\"google_maps_widget_context_token\": \"widgetcontent/tok123\"")
+
+    let md = format_result_markdown(full)
+    assert md.contains("## Sources")
+    assert md.contains("1. [Lot61 Coffee Roasters](https://maps.google.com/?cid=123)")
+}
+
+test "extract_maps_result handles error cases" {
+    let no_cands = std.json.Value.parse("{}")?
+    let e1 = try { let _ = extract_maps_result(no_cands, false)?; false } catch { MapsError { message } => message.contains("no response candidates") }
+    assert e1
+
+    let empty_text = std.json.Value.parse("{\"candidates\":[{\"content\":{\"parts\":[]}}]}")?
+    let e2 = try { let _ = extract_maps_result(empty_text, false)?; false } catch { MapsError { message } => message.contains("empty response text") }
+    assert e2
+}
+
+test "completion_script generates bash, zsh, fish and rejects unknown" {
+    let b = completion_script("bash")?
+    assert b.contains("complete -o default -F _gemini_google_maps_tool_completion")
+    let z = completion_script("zsh")?
+    assert z.contains("#compdef gemini-google-maps-tool")
+    let f = completion_script("fish")?
+    assert f.contains("complete -c gemini-google-maps-tool")
+    let bad = try { let _ = completion_script("powershell")?; false } catch { MapsError { message } => message.contains("Unsupported shell") }
+    assert bad
+}

@@ -1,0 +1,154 @@
+/// Core types, MIME detection, WAV duration inspection, and constants for gemini-transcribe-tool.
+namespace gemini_transcribe_tool_core
+
+pub const APP_NAME: str = "gemini-transcribe-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL: str = "gemini-3.5-transcribe"
+pub const MIME_M4A: str = "audio/mp4"
+pub const MAX_VOCABULARY_TERMS: u64 = 1000u64
+
+pub const DEFAULT_MAX_CHUNK_SECONDS: f64 = 3480.0
+pub const FEATURE_MAX_CHUNK_SECONDS: f64 = 1680.0
+pub const DEFAULT_OVERLAP_SECONDS: f64 = 30.0
+
+pub fn version_line() -> str {
+    "${APP_NAME} version ${APP_VERSION}"
+}
+
+@derive(Copy, Eq)
+pub enum TranscriptionMode {
+    Verbatim
+    Smart
+}
+
+pub fn parse_mode(raw: str) -> TranscriptionMode fails { gemini_core.GeminiError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "verbatim" { return .Verbatim }
+    if lower == "smart" { return .Smart }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "invalid --mode '${raw}' (expected 'verbatim' or 'smart')",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Text
+    Json
+    Srt
+    Vtt
+    Markdown
+}
+
+pub fn parse_output_format(raw: str) -> OutputFormat fails { gemini_core.GeminiError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "text" { return .Text }
+    if lower == "json" { return .Json }
+    if lower == "srt" { return .Srt }
+    if lower == "vtt" { return .Vtt }
+    if lower == "md" || lower == "markdown" { return .Markdown }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "invalid --format '${raw}' (expected text, json, srt, vtt, or markdown)",
+    }
+}
+
+pub struct TranscribeOptions {
+    pub language_codes: Vec<str> = []
+    pub vocabulary: Vec<str> = []
+    pub mode: TranscriptionMode = .Verbatim
+    pub diarization: bool = true
+    pub timestamps: bool = false
+}
+
+pub struct InteractionRequest {
+    pub model: str
+    pub uri: str
+    pub mime_type: str
+    pub config_json: str
+}
+
+@derive(Copy, Eq)
+pub struct Chunk {
+    pub start: f64
+    pub end: f64
+}
+
+pub fn Chunk.duration(c: Chunk) -> f64 {
+    c.end - c.start
+}
+
+@derive(Eq)
+pub struct Word {
+    pub text: str
+    pub start: Option<f64> = .None
+    pub end: Option<f64> = .None
+    pub speaker: Option<str> = .None
+}
+
+pub struct SpeakerTurn {
+    pub speaker: Option<str>
+    pub text: str
+    pub start: Option<f64>
+    pub end: Option<f64>
+}
+
+pub fn guess_mime(path: str) -> str fails { gemini_core.GeminiError } {
+    let ext = gemini_core.file_extension(path)
+    if ext == ".m4a" { return MIME_M4A }
+    if ext == ".mp3" { return "audio/mp3" }
+    if ext == ".wav" { return "audio/wav" }
+    if ext == ".flac" { return "audio/flac" }
+    if ext == ".ogg" { return "audio/ogg" }
+    if ext == ".opus" { return "audio/opus" }
+    if ext == ".aac" { return "audio/aac" }
+    if ext == ".webm" { return "audio/webm" }
+    if ext == ".mp4" { return "video/mp4" }
+    if ext == ".mov" { return "video/mov" }
+    if ext == ".mkv" { return "video/x-matroska" }
+    let base = gemini_core.file_basename(path)
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "unsupported audio extension '${ext}' for ${base}",
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Pure-Blood RIFF/WAVE duration probe fallback (seconds) for uncompressed PCM WAV files.
+pub fn wav_duration_seconds(bytes: [u8]) -> Option<f64> {
+    if bytes.len() < 44u64 { return .None }
+    if bytes[0u64] != 82u8 || bytes[1u64] != 73u8 || bytes[2u64] != 70u8 || bytes[3u64] != 70u8 {
+        return .None
+    }
+    if bytes[8u64] != 87u8 || bytes[9u64] != 65u8 || bytes[10u64] != 86u8 || bytes[11u64] != 69u8 {
+        return .None
+    }
+    let byte_rate: u32 = 0u32
+    let data_bytes: u32 = 0u32
+    let pos: u64 = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let c0 = bytes[pos]
+        let c1 = bytes[pos + 1u64]
+        let c2 = bytes[pos + 2u64]
+        let c3 = bytes[pos + 3u64]
+        let size = read_u32_le(bytes, pos + 4u64)
+        let body = pos + 8u64
+        if c0 == 102u8 && c1 == 109u8 && c2 == 116u8 && c3 == 32u8 && size >= 12u32 && body + 12u64 <= bytes.len() {
+            byte_rate = read_u32_le(bytes, body + 8u64)
+        } else if c0 == 100u8 && c1 == 97u8 && c2 == 116u8 && c3 == 97u8 {
+            data_bytes = size
+        }
+        let step = size.to_u64() + (size.to_u64() % 2u64)
+        if body + step <= pos { break }
+        pos = body + step
+    }
+    if byte_rate == 0u32 || data_bytes == 0u32 { return .None }
+    .Some(data_bytes.to_f64() / byte_rate.to_f64())
+}

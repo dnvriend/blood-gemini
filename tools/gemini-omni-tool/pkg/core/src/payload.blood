@@ -1,0 +1,205 @@
+/// Pure Interactions API payload builder and REST response extractors (zero I/O).
+namespace gemini_omni_tool_core
+
+pub enum InputPart {
+    Text { text: str }
+    InlineMedia { media_type: str, data: str, mime_type: str }
+    FileVideo { uri: str }
+}
+
+pub struct InteractionRequest {
+    pub model: str = DEFAULT_MODEL
+    pub parts: Vec<InputPart> = []
+    pub previous_interaction_id: Option<str> = .None
+    pub aspect_ratio: Option<AspectRatio> = .None
+    pub resolution: Option<Resolution> = .None
+    pub delivery: Option<DeliveryMode> = .None
+    pub task: Option<VideoTask> = .None
+}
+
+pub struct VideoContent {
+    pub data: Option<str> = .None
+    pub uri: Option<str> = .None
+    pub mime_type: Option<str> = .None
+}
+
+priv fn encode_part(part: InputPart) -> str {
+    match part {
+        .Text { text } => {
+            "{\"text\":${gemini_core.json_quote(text)},\"type\":\"text\"}"
+        }
+        .InlineMedia { media_type, data, mime_type } => {
+            "{\"data\":${gemini_core.json_quote(data)},\"mime_type\":${gemini_core.json_quote(mime_type)},\"type\":${gemini_core.json_quote(media_type)}}"
+        }
+        .FileVideo { uri } => {
+            "{\"type\":\"video\",\"uri\":${gemini_core.json_quote(uri)}}"
+        }
+    }
+}
+
+priv fn encode_response_format(
+    aspect: Option<AspectRatio>,
+    resolution: Option<Resolution>,
+    delivery: Option<DeliveryMode>,
+) -> Option<str> {
+    if aspect.is_none() && resolution.is_none() && delivery.is_none() {
+        return .None
+    }
+    let fields: Vec<str> = []
+    if aspect is .Some(a) {
+        fields.push("\"aspect_ratio\":${gemini_core.json_quote(a.as_str())}")
+    }
+    if delivery is .Some(d) {
+        fields.push("\"delivery\":${gemini_core.json_quote(d.as_str())}")
+    }
+    if resolution is .Some(r) {
+        fields.push("\"resolution\":${gemini_core.json_quote(r.as_str())}")
+    }
+    fields.push("\"type\":\"video\"")
+    .Some("{${std.text.join(fields, ",")}}")
+}
+
+/// Build a canonical sorted-key `POST /v1beta/interactions` JSON payload.
+pub fn build_interaction_payload(req: InteractionRequest) -> str {
+    let encoded_parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < req.parts.len() {
+        encoded_parts.push(encode_part(req.parts[i]))
+        i = i + 1u64
+    }
+    let fields: Vec<str> = []
+    if req.task is .Some(t) {
+        fields.push("\"generation_config\":{\"video_config\":{\"task\":${gemini_core.json_quote(t.as_str())}}}")
+    }
+    fields.push("\"input\":[${std.text.join(encoded_parts, ",")}]")
+    fields.push("\"model\":${gemini_core.json_quote(req.model)}")
+    if req.previous_interaction_id is .Some(pid) {
+        fields.push("\"previous_interaction_id\":${gemini_core.json_quote(pid)}")
+    }
+    if encode_response_format(req.aspect_ratio, req.resolution, req.delivery) is .Some(rf) {
+        fields.push("\"response_format\":${rf}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(fv) => {
+            if fv.as_str() is .Some(s) {
+                return .Some(s.clone())
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn find_video_in_content(content: std.json.Value) -> Option<VideoContent> {
+    match content {
+        .List { items } => {
+            let j: u64 = 0u64
+            while j < items.len() {
+                let item = items[j]
+                if opt_str_field(item, "type") == .Some("video") {
+                    return .Some(VideoContent {
+                        data: opt_str_field(item, "data"),
+                        uri: opt_str_field(item, "uri"),
+                        mime_type: opt_str_field(item, "mime_type"),
+                    })
+                }
+                j = j + 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Extract the video content object from a raw REST interaction response (`steps[] -> model_output -> content[]`).
+pub fn extract_video_from_steps(response: std.json.Value) -> VideoContent fails { gemini_core.GeminiError } {
+    let steps = response.get("steps") catch {
+        std.NotFound { .. } => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No video found in interaction response.",
+        }
+    }
+    match steps {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let step = items[i]
+                if opt_str_field(step, "type") == .Some("model_output") {
+                    let content_res: Option<std.json.Value> = try {
+                        .Some(step.get("content")?)
+                    } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    if content_res is .Some(content) {
+                        if find_video_in_content(content) is .Some(vc) {
+                            return vc
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            fail gemini_core.GeminiError {
+                kind: .Protocol,
+                message: "No video found in interaction response.",
+            }
+        }
+        _ => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No video found in interaction response.",
+        }
+    }
+}
+
+/// Decode inline base64 video bytes from an interaction response.
+pub fn extract_video_bytes(response: std.json.Value) -> Vec<u8> fails { gemini_core.GeminiError } {
+    let video = extract_video_from_steps(response)?
+    match video.data {
+        .Some(b64) => gemini_core.decode_base64(b64)?,
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "Interaction response carries no inline video data.",
+        }
+    }
+}
+
+/// Extract the hosted download URI from a uri-delivery interaction response.
+pub fn extract_video_uri(response: std.json.Value) -> str fails { gemini_core.GeminiError } {
+    let video = extract_video_from_steps(response)?
+    match video.uri {
+        .Some(u) => u,
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "Interaction response carries no video uri.",
+        }
+    }
+}
+
+/// Render a one-line human summary of an interaction response.
+pub fn interaction_summary(response: std.json.Value) -> str {
+    let id = opt_str_field(response, "id") ?? "?"
+    let status = opt_str_field(response, "status") ?? "?"
+    let model = opt_str_field(response, "model") ?? "?"
+    "id=${id} status=${status} model=${model}"
+}
+
+/// Return uppercase processing state from a Files API descriptor JSON object.
+pub fn file_state_from_value(descriptor: std.json.Value) -> str {
+    if opt_str_field(descriptor, "state") is .Some(st) {
+        return ascii_upper(st)
+    }
+    let nested: Option<std.json.Value> = try {
+        .Some(descriptor.get("file")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if nested is .Some(f) {
+        if opt_str_field(f, "state") is .Some(st) {
+            return ascii_upper(st)
+        }
+    }
+    ""
+}

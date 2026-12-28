@@ -1,0 +1,330 @@
+/// Shared CLI error types, file I/O, image loading/saving, flag helpers, and JSON output builders.
+namespace gemini_nano_banana_tool_cli
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn cli_err(msg: str) -> CliError {
+    CliError { message: msg.clone(), exit_code: 1u8 }
+}
+
+pub fn usage_err(msg: str) -> CliError {
+    CliError { message: msg.clone(), exit_code: 2u8 }
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+pub fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail usage_err("Option '${flag}' requires a value")
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+pub fn count_verbose_short(arg: str) -> u64 {
+    if !arg.starts_with("-v") { return 0u64 }
+    let i: u64 = 1u64
+    while i < arg.len() {
+        if arg.byte(i) != 118u8 { return 0u64 }
+        i = i + 1u64
+    }
+    arg.len() - 1u64
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { CliError } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(file_path)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail cli_err("Failed to create parent directory: ${dir}")
+            }
+        }
+    }
+}
+
+pub fn read_text_file(path: str, label: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail cli_err("${label} not found: ${path}. Ensure the file exists and the path is correct.")
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("Failed to read ${label}: ${path}")
+        std.Malformed { .. } => fail cli_err("${label} is not valid UTF-8: ${path}")
+    }
+}
+
+pub fn read_all_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail cli_err("No input received from stdin. Pipe content or use PROMPT or --prompt-file instead.")
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail cli_err("Failed to read from stdin")
+        }
+        if n == 0u64 { break }
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => fail cli_err("Stdin is not valid UTF-8")
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail cli_err("No input received from stdin. Pipe content or use PROMPT or --prompt-file instead.")
+    }
+    trimmed
+}
+
+pub fn load_prompt_text(
+    prompt: Option<str>,
+    prompt_file: Option<str>,
+    use_stdin: bool,
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let sources: u64 = (if prompt.is_some() { 1u64 } else { 0u64 })
+        + (if prompt_file.is_some() { 1u64 } else { 0u64 })
+        + (if use_stdin { 1u64 } else { 0u64 })
+    if sources == 0u64 {
+        fail cli_err("No prompt provided. Use one of: PROMPT (positional), --prompt-file FILE, or --stdin")
+    }
+    if sources > 1u64 {
+        fail cli_err("Multiple prompt sources provided. Use only one of: PROMPT (positional), --prompt-file, or --stdin")
+    }
+    if prompt is .Some(p) {
+        let t = p.trim()
+        if t.is_empty() { fail cli_err("Prompt cannot be empty") }
+        return t
+    }
+    if prompt_file is .Some(pf) {
+        let content = read_text_file(pf, "Prompt file")?.trim()
+        if content.is_empty() {
+            fail cli_err("Prompt file is empty: ${pf}")
+        }
+        return content
+    }
+    read_all_stdin()?
+}
+
+pub fn load_inline_image(path: str) -> gemini_nano_banana_tool_core.InlineImagePart needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail cli_err("Reference image not found: ${path}. Ensure the file exists and the path is correct.")
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail cli_err("Failed to read reference image: ${path}")
+    }
+    let mime = gemini_nano_banana_tool_core.detect_image_mime(path, raw)
+    gemini_nano_banana_tool_core.InlineImagePart {
+        mime_type: mime,
+        data_b64: gemini_core.encode_base64(raw),
+    }
+}
+
+pub fn load_reference_images(
+    paths: [str],
+    model: str,
+) -> Vec<gemini_nano_banana_tool_core.InlineImagePart> needs { std.sys.Fs } fails { CliError } {
+    let max_n = gemini_nano_banana_tool_core.max_reference_images(model)
+    if paths.len() > max_n {
+        let joined = gemini_nano_banana_tool_core.join_strs(paths, ", ")
+        fail cli_err("Too many reference images: ${paths.len()}. Maximum allowed for ${model} is ${max_n}. Provided: ${joined}")
+    }
+    let out: Vec<gemini_nano_banana_tool_core.InlineImagePart> = []
+    let i: u64 = 0u64
+    while i < paths.len() {
+        out.push(load_inline_image(paths[i])?)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn save_image_file(
+    raw_bytes: [u8],
+    output_path: str,
+    jpeg_quality: u32,
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let (final_bytes, fmt) = gemini_nano_banana_tool_core.convert_image_for_path(raw_bytes, output_path, jpeg_quality) catch {
+        e => fail cli_err(e.message)
+    }
+    ensure_parent_dir(output_path)?
+    std.sys.Fs.write(output_path, final_bytes) catch {
+        std.sys.IoError { .. } => fail cli_err("Failed to save image to ${output_path}")
+    }
+    fmt
+}
+
+pub fn resolve_api_auth(
+    api_key: Option<str>,
+    use_vertex: bool,
+    project: Option<str>,
+    location: Option<str>,
+) -> str needs { std.sys.Env } fails { CliError } {
+    let vertex_env = match std.sys.Env.var("GOOGLE_GENAI_USE_VERTEXAI") {
+        .Some(v) => {
+            let lv = gemini_core.ascii_lower(v.trim())
+            lv == "true" || lv == "1" || lv == "yes"
+        }
+        .None => false,
+    }
+    if use_vertex || vertex_env {
+        let proj = match project { .Some(p) => p.clone(), .None => std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? "" }
+        let loc = match location { .Some(l) => l.clone(), .None => std.sys.Env.var("GOOGLE_CLOUD_LOCATION") ?? "" }
+        if proj.is_empty() {
+            fail cli_err("GOOGLE_CLOUD_PROJECT environment variable or --project is required for Vertex AI.")
+        }
+        if loc.is_empty() {
+            fail cli_err("GOOGLE_CLOUD_LOCATION environment variable or --location is required for Vertex AI.")
+        }
+        fail cli_err("Vertex AI OAuth mode is not enabled in the standalone Developer API client; unset GOOGLE_GENAI_USE_VERTEXAI and set GEMINI_API_KEY (or pass --api-key).")
+    }
+    gemini_client.resolve_api_key(api_key, true) catch {
+        e => fail cli_err(e.message)
+    }
+}
+
+pub fn collect_warnings(warnings: [str], verbose: u64, extra_info: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        out.push("[WARNING] ${warnings[i]}\n")
+        i = i + 1u64
+    }
+    if verbose > 0u64 {
+        let j: u64 = 0u64
+        while j < extra_info.len() {
+            out.push("[INFO] ${extra_info[j]}\n")
+            j = j + 1u64
+        }
+    }
+    out.trim()
+}
+
+pub struct ImageResultMeta {
+    pub output_path: str
+    pub model: str
+    pub aspect_ratio: str
+    pub resolution_quality: str
+}
+
+priv fn push_common_image_result_prefix(mut b: std.bytes.Bytes, meta: ImageResultMeta) {
+    let res_str = gemini_nano_banana_tool_core.format_resolution(meta.aspect_ratio)
+    b.push_str("{\"output_path\":")
+    gemini_core.push_json_str(mut b, meta.output_path)
+    b.push_str(",\"model\":")
+    gemini_core.push_json_str(mut b, meta.model)
+    b.push_str(",\"aspect_ratio\":")
+    gemini_core.push_json_str(mut b, meta.aspect_ratio)
+    b.push_str(",\"resolution\":")
+    gemini_core.push_json_str(mut b, res_str)
+    b.push_str(",\"resolution_quality\":")
+    gemini_core.push_json_str(mut b, meta.resolution_quality)
+}
+
+priv fn push_common_image_result_metrics(
+    mut b: std.bytes.Bytes,
+    ext: gemini_nano_banana_tool_core.ExtractedImage,
+) {
+    b.push_str(",\"token_count\":${ext.token_count}")
+    b.push_str(",\"estimated_cost_usd\":${ext.estimated_cost_usd}")
+    b.push_str(",\"response_text\":")
+    gemini_nano_banana_tool_core.push_opt_str_json(mut b, ext.response_text)
+    b.push_str(",\"thought_count\":${ext.thought_count}")
+}
+
+pub fn format_generate_result_json(
+    meta: ImageResultMeta,
+    ref_count: u64,
+    ext: gemini_nano_banana_tool_core.ExtractedImage,
+    promptgen_res: Option<gemini_nano_banana_tool_core.PromptgenResult>,
+    original_prompt: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    push_common_image_result_prefix(mut b, meta)
+    b.push_str(",\"reference_image_count\":${ref_count}")
+    push_common_image_result_metrics(mut b, ext)
+    b.push_str(",\"metadata\":{\"model_type\":\"gemini\",\"finish_reason\":")
+    gemini_core.push_json_str(mut b, ext.finish_reason)
+    b.push_str(",\"safety_ratings\":null}")
+    if ext.grounding is .Some(g) {
+        b.push_str(",\"grounding\":")
+        gemini_nano_banana_tool_core.push_grounding_json(mut b, g)
+    }
+    b.push_str(",\"promptgen\":")
+    match promptgen_res {
+        .Some(pg) => {
+            b.push_str("{\"enabled\":true,\"original_prompt\":")
+            gemini_core.push_json_str(mut b, original_prompt)
+            b.push_str(",\"enhanced_prompt\":")
+            gemini_core.push_json_str(mut b, pg.prompt)
+            b.push_str(",\"template_used\":")
+            gemini_nano_banana_tool_core.push_opt_str_json(mut b, pg.template_used)
+            b.push_str(",\"tokens_used\":${pg.tokens_used},\"estimated_cost_usd\":${pg.estimated_cost_usd}}")
+        }
+        .None => b.push_str("{\"enabled\":false}"),
+    }
+    b.push_str("}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}
+
+pub fn format_edit_result_json(
+    meta: ImageResultMeta,
+    input_image: str,
+    ext: gemini_nano_banana_tool_core.ExtractedImage,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    push_common_image_result_prefix(mut b, meta)
+    b.push_str(",\"input_image\":")
+    gemini_core.push_json_str(mut b, input_image)
+    push_common_image_result_metrics(mut b, ext)
+    b.push_str(",\"metadata\":{\"model_type\":\"gemini\",\"operation\":\"edit\",\"finish_reason\":")
+    gemini_core.push_json_str(mut b, ext.finish_reason)
+    b.push_str(",\"safety_ratings\":null}}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}

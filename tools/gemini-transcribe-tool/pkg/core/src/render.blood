@@ -1,0 +1,277 @@
+/// Transcript renderers (text, JSON, SRT, WebVTT, Markdown) and shell completion scripts.
+namespace gemini_transcribe_tool_core
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { std.text.show(n) }
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { std.text.show(n) }
+}
+
+pub fn format_short_clock(seconds: f64) -> str {
+    let total = if seconds <= 0.0 { 0u64 } else { seconds.to_u64() }
+    let hours = total / 3600u64
+    let rem = total % 3600u64
+    let minutes = rem / 60u64
+    let secs = rem % 60u64
+    if hours > 0u64 {
+        "${hours}:${pad2(minutes)}:${pad2(secs)}"
+    } else {
+        "${pad2(minutes)}:${pad2(secs)}"
+    }
+}
+
+priv fn split_hms_ms(seconds: f64) -> (u64, u64, u64, u64) {
+    let total_ms = if seconds <= 0.0 { 0u64 } else { (seconds * 1000.0 + 0.5).to_u64() }
+    let millis = total_ms % 1000u64
+    let total_s = total_ms / 1000u64
+    let hours = total_s / 3600u64
+    let rem = total_s % 3600u64
+    let minutes = rem / 60u64
+    let secs = rem % 60u64
+    (hours, minutes, secs, millis)
+}
+
+pub fn format_clock(seconds: f64, srt: bool) -> str {
+    let (hours, minutes, secs, millis) = split_hms_ms(seconds)
+    if srt {
+        return "${pad2(hours)}:${pad2(minutes)}:${pad2(secs)},${pad3(millis)}"
+    }
+    if hours > 0u64 {
+        "${pad2(hours)}:${pad2(minutes)}:${pad2(secs)}"
+    } else {
+        "${pad2(minutes)}:${pad2(secs)}"
+    }
+}
+
+pub fn format_vtt_clock(seconds: f64) -> str {
+    let (hours, minutes, secs, millis) = split_hms_ms(seconds)
+    "${pad2(hours)}:${pad2(minutes)}:${pad2(secs)}.${pad3(millis)}"
+}
+
+pub fn build_speaker_turns(words: [Word]) -> Vec<SpeakerTurn> {
+    let turns: Vec<SpeakerTurn> = []
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i]
+        let same = if !turns.is_empty() {
+            turns[turns.len() - 1u64].speaker == w.speaker
+        } else {
+            false
+        }
+        if same {
+            let idx = turns.len() - 1u64
+            let joined = "${turns[idx].text} ${w.text}".trim()
+            turns[idx].text = joined
+            if w.end.is_some() {
+                turns[idx].end = w.end
+            }
+        } else {
+            let spk: Option<str> = match w.speaker {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            turns.push(SpeakerTurn {
+                speaker: spk,
+                text: w.text.clone(),
+                start: w.start,
+                end: w.end,
+            })
+        }
+        i = i + 1u64
+    }
+    turns
+}
+
+pub fn render_text(words: [Word], timestamps: bool) -> str {
+    if words.is_empty() { return "" }
+    let turns = build_speaker_turns(words)
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < turns.len() {
+        let t = turns[i]
+        let prefix = match t.speaker {
+            .Some(s) => "[${s}] ",
+            .None => "",
+        }
+        let stamp = if timestamps {
+            match t.start {
+                .Some(sv) => "(${format_clock(sv, false)}) ",
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        lines.push("${prefix}${stamp}${t.text}")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_srt(words: [Word]) -> str {
+    let turns = build_speaker_turns(words)
+    let blocks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < turns.len() {
+        let t = turns[i]
+        let start = t.start ?? 0.0
+        let end = t.end ?? (start + 2.0)
+        let text = match t.speaker {
+            .Some(s) => "[${s}] ${t.text}",
+            .None => t.text.clone(),
+        }
+        let num = i + 1u64
+        blocks.push("${num}\n${format_clock(start, true)} --> ${format_clock(end, true)}\n${text}")
+        i = i + 1u64
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+pub fn render_vtt(words: [Word]) -> str {
+    let turns = build_speaker_turns(words)
+    let blocks: Vec<str> = ["WEBVTT"]
+    let i: u64 = 0u64
+    while i < turns.len() {
+        let t = turns[i]
+        let start = t.start ?? 0.0
+        let end = t.end ?? (start + 2.0)
+        let text = match t.speaker {
+            .Some(s) => "<v ${s}>${t.text}",
+            .None => t.text.clone(),
+        }
+        blocks.push("${format_vtt_clock(start)} --> ${format_vtt_clock(end)}\n${text}")
+        i = i + 1u64
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+pub fn render_markdown(words: [Word], text: str, timestamps: bool) -> str {
+    if words.is_empty() { return text.clone() }
+    let turns = build_speaker_turns(words)
+    let blocks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < turns.len() {
+        let t = turns[i]
+        let spk = match t.speaker {
+            .Some(s) => "**${s}**",
+            .None => "**Transcript**",
+        }
+        let stamp = if timestamps {
+            match t.start {
+                .Some(sv) => " *(${format_clock(sv, false)})*",
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        blocks.push("${spk}${stamp}: ${t.text}")
+        i = i + 1u64
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+priv fn push_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(n) => b.push_str(std.text.show(n)),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => gemini_core.push_json_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+}
+
+pub fn render_json(words: [Word], text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len() + words.len() * 64u64 + 64u64)
+    b.push_str("{\"text\":")
+    gemini_core.push_json_str(mut b, text)
+    b.push_str(",\"words\":[")
+    let i: u64 = 0u64
+    while i < words.len() {
+        if i > 0u64 { b.push_str(",") }
+        let w = words[i]
+        b.push_str("{\"text\":")
+        gemini_core.push_json_str(mut b, w.text)
+        b.push_str(",\"start\":")
+        push_opt_f64(mut b, w.start)
+        b.push_str(",\"end\":")
+        push_opt_f64(mut b, w.end)
+        b.push_str(",\"speaker\":")
+        push_opt_str(mut b, w.speaker)
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    let compact = b.to_str() ?? "{\"text\":\"\",\"words\":[]}"
+    gemini_core.dump_json_pretty(compact)
+}
+
+pub fn render_transcript(format: OutputFormat, text: str, words: [Word]) -> str {
+    match format {
+        .Json => render_json(words, text),
+        .Srt => render_srt(words),
+        .Vtt => render_vtt(words),
+        .Markdown => render_markdown(words, text, !words.is_empty()),
+        .Text => if !words.is_empty() { render_text(words, true) } else { text.clone() },
+    }
+}
+
+pub fn completion_script(shell: str) -> str fails { gemini_core.GeminiError } {
+    let s = gemini_core.ascii_lower(shell.trim())
+    if s == "bash" {
+        return r#"_gemini_transcribe_tool_complete() {
+    local cur prev words cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "transcribe completion list-languages guide mcp --help --version" -- "${cur}") )
+        return 0
+    fi
+    if [[ "${COMP_WORDS[1]}" == "transcribe" ]]; then
+        COMPREPLY=( $(compgen -W "-l --language -V --vocabulary -m --mode --diarization --no-diarization --timestamps --no-timestamps -f --format -o --output --model --max-chunk-minutes --overlap-seconds --dry-run --json --api-key --help" -- "${cur}") )
+        return 0
+    fi
+}
+complete -o default -F _gemini_transcribe_tool_complete gemini-transcribe-tool"#
+    }
+    if s == "zsh" {
+        return r#"#compdef gemini-transcribe-tool
+
+_gemini_transcribe_tool() {
+  local -a commands
+  commands=(
+    'transcribe:Transcribe an audio file with Gemini 3.5 Transcribe'
+    'completion:Generate shell completion scripts'
+    'list-languages:List supported BCP-47 language codes'
+    'guide:Print 1-screen agent cheat sheet'
+    'mcp:Run native stdio MCP server'
+  )
+  _describe 'command' commands
+}
+
+compdef _gemini_transcribe_tool gemini-transcribe-tool"#
+    }
+    if s == "fish" {
+        return r#"complete -c gemini-transcribe-tool -f
+complete -c gemini-transcribe-tool -n '__fish_use_subcommand' -a 'transcribe' -d 'Transcribe an audio file'
+complete -c gemini-transcribe-tool -n '__fish_use_subcommand' -a 'completion' -d 'Generate shell completion scripts'
+complete -c gemini-transcribe-tool -n '__fish_use_subcommand' -a 'list-languages' -d 'List supported BCP-47 languages'
+complete -c gemini-transcribe-tool -n '__fish_use_subcommand' -a 'guide' -d 'Print agent cheat sheet'
+complete -c gemini-transcribe-tool -n '__fish_use_subcommand' -a 'mcp' -d 'Run native stdio MCP server'"#
+    }
+    if s == "powershell" || s == "pwsh" {
+        return r#"Register-ArgumentCompleter -Native -CommandName gemini-transcribe-tool -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    @('transcribe', 'completion', 'list-languages', 'guide', 'mcp') |
+        Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+}"#
+    }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "unsupported shell '${shell}' (expected bash, zsh, fish, powershell, or pwsh)",
+    }
+}

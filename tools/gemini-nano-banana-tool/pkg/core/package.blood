@@ -1,0 +1,11 @@
+Package {
+    name: "gemini_nano_banana_tool_core"
+    version: "3.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "gemini_core", caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,136 @@
+/// Pure YAML 1.2.2 voice profile loader (~/.config/gemini-tts/profiles.yaml) and style composer.
+namespace gemini_tts_tool_core
+
+@derive(std.Json, Eq)
+pub struct VoiceProfile {
+    pub name: str
+    pub voice: str
+    pub style: str = ""
+    pub model: str = DEFAULT_MODEL
+}
+
+pub fn compose_style(base_style: Option<str>, line_style: Option<str>) -> Option<str> {
+    let base = match base_style {
+        .Some(b) => b.trim(),
+        .None => "",
+    }
+    let line = match line_style {
+        .Some(l) => l.trim(),
+        .None => "",
+    }
+    if !base.is_empty() && !line.is_empty() {
+        let sep = if base.ends_with(".") || base.ends_with("!") || base.ends_with("?") {
+            " "
+        } else {
+            ". "
+        }
+        return .Some("${base}${sep}${line}")
+    }
+    if !line.is_empty() { return .Some(line) }
+    if !base.is_empty() { return .Some(base) }
+    .None
+}
+
+pub fn parse_profiles_yaml(raw_yaml: str) -> Vec<VoiceProfile> fails { TtsError } {
+    if raw_yaml.trim().is_empty() { return [] }
+    let doc = yaml.Doc.parse(raw_yaml) catch {
+        e => fail TtsError { message: "Failed to parse profiles YAML: ${e}" }
+    }
+    let root = match doc.root_id() {
+        .Some(r) => r,
+        .None => return [],
+    }
+    if doc.kind(root) != .Map { return [] }
+    let names: Vec<str> = []
+    let by_name = Map.new<str, VoiceProfile>()
+
+    let cur = doc.first_child(root)
+    while cur is .Some(key_id) {
+        let val_opt = doc.next_sibling(key_id)
+        let val_id = match val_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let next_key = doc.next_sibling(val_id)
+        if doc.as_str(key_id) is .Some(name) {
+            if doc.kind(val_id) == .Map {
+                if doc.get(val_id, "voice") is .Some(v_id) {
+                    if doc.as_str(v_id) is .Some(raw_voice) {
+                        let voice = validate_voice(raw_voice.trim())?
+                        let style = match doc.get(val_id, "style") {
+                            .Some(s_id) => (doc.as_str(s_id) ?? "").trim(),
+                            .None => "",
+                        }
+                        let model = match doc.get(val_id, "model") {
+                            .Some(m_id) => {
+                                let ms = (doc.as_str(m_id) ?? "").trim()
+                                if ms.is_empty() { DEFAULT_MODEL } else { validate_model(ms)? }
+                            }
+                            .None => DEFAULT_MODEL,
+                        }
+                        if !by_name.contains(name) {
+                            names.push(name.clone())
+                        }
+                        by_name.insert(name.clone(), VoiceProfile {
+                            name: name,
+                            voice: voice,
+                            style: style,
+                            model: model,
+                        })
+                    }
+                }
+            }
+        }
+        cur = next_key
+    }
+    names.sort()
+    let out: Vec<VoiceProfile> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        if by_name.lookup(names[i]) is .Some(p) {
+            out.push(p)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn find_profile(profiles: [VoiceProfile], name: str, path_label: str) -> VoiceProfile fails { TtsError } {
+    let avail: Vec<str> = []
+    let i: u64 = 0u64
+    while i < profiles.len() {
+        if profiles[i].name == name {
+            return VoiceProfile {
+                name: profiles[i].name.clone(),
+                voice: profiles[i].voice.clone(),
+                style: profiles[i].style.clone(),
+                model: profiles[i].model.clone(),
+            }
+        }
+        avail.push(profiles[i].name.clone())
+        i = i + 1u64
+    }
+    let avail_str = if avail.is_empty() { "(none)" } else { std.text.join(avail, ", ") }
+    fail TtsError {
+        message: "Unknown Gemini TTS profile '${name}' in ${path_label}.\nAvailable profiles: ${avail_str}",
+    }
+}
+
+pub fn format_profiles_list(path_label: str, profiles: [VoiceProfile]) -> str {
+    if profiles.is_empty() {
+        return "No profiles found in ${path_label}"
+    }
+    let lines: Vec<str> = ["Profiles (${path_label}):", ""]
+    let i: u64 = 0u64
+    while i < profiles.len() {
+        let p = profiles[i]
+        let name_pad = p.name.clone()
+        while name_pad.len() < 16u64 { name_pad.push(" ") }
+        let voice_pad = p.voice.clone()
+        while voice_pad.len() < 12u64 { voice_pad.push(" ") }
+        let suffix = if p.style.is_empty() { "" } else { " — ${p.style}" }
+        lines.push("  • ${name_pad} -> ${voice_pad} (${p.model})${suffix}")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}

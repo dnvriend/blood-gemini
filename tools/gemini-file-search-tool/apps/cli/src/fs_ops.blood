@@ -1,0 +1,198 @@
+/// Filesystem discovery, glob expansion, `.gitignore` loading, SHA-256 hashing, and local store cache I/O.
+namespace gemini_file_search_tool_cli
+
+pub fn expand_home_path(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" || raw.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if raw == "~" { return home }
+            return "${home}${raw[1u64..raw.len()]}"
+        }
+    }
+    raw.clone()
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest[0u64..32u64])
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))
+}
+
+pub fn file_mtime_secs(st: std.sys.Stat) -> f64 {
+    st.modified.ns.to_f64() / 1_000_000_000.0
+}
+
+pub fn cache_stores_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = std.path.join(std.path.join(std.path.join(home, ".config"), gemini_file_search_tool_core.APP_NAME), "stores")
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail CliError { message: "Failed to create cache directory '${dir}': ${e}" }
+    }
+    dir
+}
+
+pub fn cache_file_path(store_name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let dir = cache_stores_dir()?
+    std.path.join(dir, gemini_file_search_tool_core.store_name_to_cache_filename(store_name))
+}
+
+pub fn load_store_cache(store_name: str) -> Vec<gemini_file_search_tool_core.CacheEntry> needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_file_path(store_name) catch { CliError { .. } => return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return [] }
+    if !exists { return [] }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    gemini_file_search_tool_core.parse_cache_json(txt)
+}
+
+pub fn save_store_cache(store_name: str, entries: [gemini_file_search_tool_core.CacheEntry]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_file_path(store_name) catch { CliError { .. } => return false }
+    let txt = gemini_file_search_tool_core.serialize_cache_json(entries)
+    std.sys.Fs.write(path, std.bytes.of_str(txt)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn remove_store_cache(store_name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_file_path(store_name) catch { CliError { .. } => return false }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false }
+    if !exists { return false }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let last = gemini_file_search_tool_core.rfind_byte(path, 47u8)
+    if last <= 0 { return .None }
+    .Some(path[0u64..last.to_u64()].clone())
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(txt)
+}
+
+priv fn resolve_or_fallback(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn load_nearest_gitignore(start_dir: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let cur = resolve_or_fallback(start_dir)
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let gi = std.path.join(cur, ".gitignore")
+        if read_optional_text(gi) is .Some(txt) {
+            return (gemini_file_search_tool_core.parse_gitignore_text(txt), cur)
+        }
+        match parent_dir(cur) {
+            .Some(p) => {
+                if p == cur { break }
+                cur = p
+            }
+            .None => break,
+        }
+        depth = depth + 1u64
+    }
+    ([], start_dir.clone())
+}
+
+priv fn relative_to(abs_path: str, base_dir: str) -> str {
+    let prefix = if base_dir.ends_with("/") { base_dir.clone() } else { "${base_dir}/" }
+    if abs_path.starts_with(prefix) {
+        return abs_path[prefix.len()..abs_path.len()].clone()
+    }
+    gemini_core.file_basename(abs_path)
+}
+
+priv fn walk_dir_files(dir: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32u64 { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let ent = entries[i]
+        let child = std.path.join(dir, ent.name)
+        if ent.kind == .Dir {
+            if ent.name != ".git" && ent.name != ".venv" && ent.name != "node_modules" && ent.name != "__pycache__" {
+                walk_dir_files(child, mut out, depth + 1u64)
+            }
+        } else if ent.kind == .File {
+            out.push(child)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+priv fn expand_direct_path(
+    expanded: str,
+    gi_dir: str,
+    gi_patterns: [str],
+    mut found: Vec<str>,
+) needs { std.sys.Fs } {
+    let abs = resolve_or_fallback(expanded)
+    if !is_regular_file(abs) { return }
+    let rel = relative_to(abs, gi_dir)
+    if !gemini_file_search_tool_core.should_skip_path(abs, rel, gi_patterns) {
+        found.push(abs)
+    }
+}
+
+priv fn expand_glob_entry(
+    expanded: str,
+    cwd: str,
+    gi_dir: str,
+    gi_patterns: [str],
+    mut found: Vec<str>,
+) needs { std.sys.Fs } {
+    let (base_opt, rel_glob) = gemini_file_search_tool_core.split_glob_base(expanded)
+    let base_dir = match base_opt {
+        .Some(b) => resolve_or_fallback(b),
+        .None => cwd.clone(),
+    }
+    let all_files: Vec<str> = []
+    walk_dir_files(base_dir, mut all_files, 0u64)
+    let j: u64 = 0u64
+    while j < all_files.len() {
+        let f = all_files[j]
+        let rel_to_base = relative_to(f, base_dir)
+        if gemini_file_search_tool_core.glob_match_path(rel_glob, rel_to_base) {
+            let rel_to_gi = relative_to(f, gi_dir)
+            if !gemini_file_search_tool_core.should_skip_path(f, rel_to_gi, gi_patterns) {
+                found.push(f.clone())
+            }
+        }
+        j = j + 1u64
+    }
+}
+
+pub fn expand_file_patterns(
+    patterns: [str],
+    ignore_gitignore: bool,
+) -> (Vec<str>, u64) needs { std.sys.Env, std.sys.Fs } {
+    let cwd = resolve_or_fallback(".")
+    let empty_gi: Vec<str> = []
+    let (gi_patterns, gi_dir) = if ignore_gitignore { (empty_gi, cwd.clone()) } else { load_nearest_gitignore(cwd) }
+    let found: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let expanded = expand_home_path(patterns[i])
+        if gemini_file_search_tool_core.has_wildcards(expanded) {
+            expand_glob_entry(expanded, cwd, gi_dir, gi_patterns, mut found)
+        } else {
+            expand_direct_path(expanded, gi_dir, gi_patterns, mut found)
+        }
+        i = i + 1u64
+    }
+    (found, gi_patterns.len())
+}

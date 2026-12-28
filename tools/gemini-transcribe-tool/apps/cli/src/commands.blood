@@ -1,0 +1,582 @@
+/// CLI command handlers for gemini-transcribe-tool (transcribe, completion, list-languages, guide).
+namespace gemini_transcribe_tool_cli
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if (args[i] == "--format" || args[i] == "-f") && i + 1u64 < args.len() && args[i + 1u64] == "json" {
+            return true
+        }
+        if args[i] == "--format=json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+priv fn resolve_existing_audio(raw_audio: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if raw_audio.is_empty() {
+        fail CliError { code: 2u8, message: "missing required AUDIO argument (run 'gemini-transcribe-tool transcribe --help')" }
+    }
+    let audio_path = expand_home(raw_audio)
+    let exists = std.sys.Fs.exists(audio_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail CliError { code: 1u8, message: "audio file not found: ${audio_path}" }
+    }
+    audio_path
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { code: 2u8, message: "option '${flag}' requires a value" }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+pub struct TranscribeFlags {
+    pub audio: str = ""
+    pub languages: Vec<str> = []
+    pub vocabulary: Vec<str> = []
+    pub mode: gemini_transcribe_tool_core.TranscriptionMode = .Verbatim
+    pub diarization: bool = true
+    pub timestamps: bool = false
+    pub format: gemini_transcribe_tool_core.OutputFormat = .Text
+    pub output: Option<str> = .None
+    pub model: str = gemini_transcribe_tool_core.DEFAULT_MODEL
+    pub max_chunk_minutes: Option<f64> = .None
+    pub overlap_seconds: f64 = gemini_transcribe_tool_core.DEFAULT_OVERLAP_SECONDS
+    pub dry_run: bool = false
+    pub json_output: bool = false
+    pub api_key: Option<str> = .None
+    pub verbose: u8 = 0u8
+    pub show_help: bool = false
+}
+
+priv fn to_core_options(f: TranscribeFlags) -> gemini_transcribe_tool_core.TranscribeOptions {
+    gemini_transcribe_tool_core.TranscribeOptions {
+        language_codes: f.languages.clone(),
+        vocabulary: f.vocabulary.clone(),
+        mode: f.mode,
+        diarization: f.diarization,
+        timestamps: f.timestamps,
+    }
+}
+
+priv fn parse_float_opt(raw: str, flag: str) -> f64 fails { CliError } {
+    std.num.parse_f64(raw.trim()) catch {
+        std.Malformed { .. } => fail CliError { code: 2u8, message: "invalid numeric value '${raw}' for ${flag}" }
+    }
+}
+
+priv fn try_parse_bool_flag(raw: str, mut f: TranscribeFlags) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--diarization" { f.diarization = true; return true }
+    if raw == "--no-diarization" { f.diarization = false; return true }
+    if raw == "--timestamps" { f.timestamps = true; return true }
+    if raw == "--no-timestamps" { f.timestamps = false; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    if raw == "--json" { f.json_output = true; f.format = .Json; return true }
+    if raw == "-v" || raw == "--verbose" { f.verbose = f.verbose + 1u8; return true }
+    if raw == "-vv" { f.verbose = f.verbose + 2u8; return true }
+    if raw == "-vvv" { f.verbose = f.verbose + 3u8; return true }
+    false
+}
+
+priv fn try_parse_value_flag(
+    args: [str],
+    mut i: u64,
+    flag: str,
+    iv: Option<str>,
+    mut f: TranscribeFlags,
+) -> bool fails { CliError } {
+    if flag == "--language" || flag == "-l" {
+        f.languages.push(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--vocabulary" || flag == "-V" {
+        f.vocabulary.push(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--mode" || flag == "-m" {
+        let mv = take_val(args, mut i, flag, iv)?
+        f.mode = gemini_transcribe_tool_core.parse_mode(mv) catch {
+            e => fail CliError { code: 2u8, message: e.message }
+        }
+        return true
+    }
+    if flag == "--format" || flag == "-f" {
+        let fv = take_val(args, mut i, flag, iv)?
+        f.format = gemini_transcribe_tool_core.parse_output_format(fv) catch {
+            e => fail CliError { code: 2u8, message: e.message }
+        }
+        if f.format == .Json { f.json_output = true }
+        return true
+    }
+    if flag == "--output" || flag == "-o" {
+        f.output = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--model" {
+        f.model = take_val(args, mut i, flag, iv)?
+        return true
+    }
+    if flag == "--max-chunk-minutes" {
+        let mv = take_val(args, mut i, flag, iv)?
+        f.max_chunk_minutes = .Some(parse_float_opt(mv, flag)?)
+        return true
+    }
+    if flag == "--overlap-seconds" {
+        let ov = take_val(args, mut i, flag, iv)?
+        f.overlap_seconds = parse_float_opt(ov, flag)?
+        return true
+    }
+    if flag == "--api-key" {
+        f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    false
+}
+
+pub fn parse_transcribe_flags(args: [str], initial_verbose: u8) -> TranscribeFlags fails { CliError } {
+    let f = TranscribeFlags { verbose: initial_verbose }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if try_parse_bool_flag(raw, mut f) {
+            i = i + 1u64
+            continue
+        }
+        let (flag, iv) = split_eq(raw)
+        if try_parse_value_flag(args, mut i, flag, iv, mut f)? {
+            i = i + 1u64
+            continue
+        }
+        if raw.starts_with("-") && raw != "-" {
+            fail CliError { code: 2u8, message: "unknown option: ${raw}" }
+        }
+        if !f.audio.is_empty() {
+            fail CliError { code: 2u8, message: "unexpected extra argument: ${raw}" }
+        }
+        f.audio = raw.clone()
+        i = i + 1u64
+    }
+    f
+}
+
+pub struct TranscribeSummary {
+    pub text: str
+    pub words: Vec<gemini_transcribe_tool_core.Word>
+    pub rendered: str
+    pub cost: gemini_transcribe_tool_core.Cost
+    pub duration: f64
+    pub chunk_count: u64
+    pub warnings: Vec<str>
+}
+
+priv struct ChunkCall {
+    api_key: str
+    chunk_path: str
+    mime_type: str
+    config_json: str
+    model: str
+    duration: f64
+}
+
+priv struct ChunkBatch {
+    costs: Vec<gemini_transcribe_tool_core.Cost>
+    text_parts: Vec<str>
+    chunk_words: Vec<Vec<gemini_transcribe_tool_core.Word>>
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail CliError { code: 1u8, message: "failed to create directory: ${dir}" }
+            }
+        }
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        std.sys.IoError { .. } => fail CliError { code: 1u8, message: "failed to write transcript: ${path}" }
+    }
+}
+
+priv fn transcribe_single_chunk(
+    cfg: gemini_client.GeminiConfig,
+    call: ChunkCall,
+) -> (str, Vec<gemini_transcribe_tool_core.Word>, gemini_transcribe_tool_core.Cost) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let uploaded = upload_audio_file(cfg, call.api_key, call.chunk_path, call.mime_type)?
+    let active = wait_file_active(cfg, call.api_key, move uploaded)?
+    let req_json = gemini_transcribe_tool_core.build_interaction_request_json(
+        gemini_transcribe_tool_core.InteractionRequest {
+            model: call.model.clone(),
+            uri: active.uri.clone(),
+            mime_type: call.mime_type.clone(),
+            config_json: call.config_json.clone(),
+        },
+    )
+    let resp = gemini_client.create_interaction(cfg, call.api_key, req_json) catch {
+        e => fail CliError { code: 1u8, message: e.message }
+    }
+    let text = gemini_transcribe_tool_core.extract_output_text(resp)
+    let words = gemini_transcribe_tool_core.extract_words(resp)
+    let cost = match gemini_transcribe_tool_core.extract_usage(resp) {
+        .Some((inp, outp)) => gemini_transcribe_tool_core.cost_for(inp, outp, false),
+        .None => gemini_transcribe_tool_core.estimate_cost(call.duration, text),
+    }
+    (text, words, cost)
+}
+
+priv fn validate_flags(opts: gemini_transcribe_tool_core.TranscribeOptions) fails { CliError } {
+    let all_errors = gemini_transcribe_tool_core.validate_options(opts)
+    let lang_errors = gemini_transcribe_tool_core.validate_language_codes(opts.language_codes)
+    let li: u64 = 0u64
+    while li < lang_errors.len() {
+        all_errors.push(lang_errors[li].clone())
+        li = li + 1u64
+    }
+    if !all_errors.is_empty() {
+        fail CliError { code: 2u8, message: std.text.join(all_errors, "; ") }
+    }
+}
+
+priv fn transcribe_cut_chunk(
+    cfg: gemini_client.GeminiConfig,
+    base: ChunkCall,
+    chunk: gemini_transcribe_tool_core.Chunk,
+    index: u64,
+    ext: str,
+    mut warnings: Vec<str>,
+) -> (str, Vec<gemini_transcribe_tool_core.Word>, gemini_transcribe_tool_core.Cost) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let tmp_path = make_temp_chunk_path(index, ext)
+    cut_chunk(base.chunk_path, chunk, tmp_path)?
+    let call = ChunkCall {
+        api_key: base.api_key.clone(),
+        chunk_path: tmp_path.clone(),
+        mime_type: base.mime_type.clone(),
+        config_json: base.config_json.clone(),
+        model: base.model.clone(),
+        duration: chunk.duration(),
+    }
+    let res: Result<(str, Vec<gemini_transcribe_tool_core.Word>, gemini_transcribe_tool_core.Cost), CliError> = try {
+        Result.Ok(transcribe_single_chunk(cfg, call)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let removed = try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !removed {
+        warnings.push("warning: failed to remove temporary chunk file: ${tmp_path}")
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_chunk_batch(
+    cfg: gemini_client.GeminiConfig,
+    base: ChunkCall,
+    chunks: [gemini_transcribe_tool_core.Chunk],
+    ext: str,
+    mut warnings: Vec<str>,
+) -> ChunkBatch needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let costs: Vec<gemini_transcribe_tool_core.Cost> = []
+    let text_parts: Vec<str> = []
+    let chunk_words: Vec<Vec<gemini_transcribe_tool_core.Word>> = []
+    if chunks.len() == 1u64 {
+        let single_call = ChunkCall {
+            api_key: base.api_key.clone(),
+            chunk_path: base.chunk_path.clone(),
+            mime_type: base.mime_type.clone(),
+            config_json: base.config_json.clone(),
+            model: base.model.clone(),
+            duration: chunks[0u64].duration(),
+        }
+        let (c_text, c_words, c_cost) = transcribe_single_chunk(cfg, single_call)?
+        costs.push(c_cost)
+        if !c_text.is_empty() { text_parts.push(c_text) }
+        chunk_words.push(c_words)
+        return ChunkBatch { costs: costs, text_parts: text_parts, chunk_words: chunk_words }
+    }
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let (c_text, c_words, c_cost) = transcribe_cut_chunk(cfg, base, chunks[ci], ci, ext, mut warnings)?
+        costs.push(c_cost)
+        if !c_text.is_empty() { text_parts.push(c_text) }
+        chunk_words.push(c_words)
+        ci = ci + 1u64
+    }
+    ChunkBatch { costs: costs, text_parts: text_parts, chunk_words: chunk_words }
+}
+
+pub fn execute_transcription(f: TranscribeFlags) -> TranscribeSummary needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let audio_path = resolve_existing_audio(f.audio)?
+    let opts = to_core_options(f)
+    validate_flags(opts)?
+
+    let warnings: Vec<str> = []
+    if f.diarization && !f.timestamps {
+        warnings.push("warning: the API only returns speaker labels together with word timestamps; add --timestamps to get [spk:*] attribution")
+    }
+
+    let key = gemini_client.resolve_api_key(f.api_key, false) catch {
+        e => fail CliError { code: 1u8, message: e.message }
+    }
+    let duration = probe_duration(audio_path)?
+    let mime_type = gemini_transcribe_tool_core.guess_mime(audio_path) catch {
+        e => fail CliError { code: 1u8, message: e.message }
+    }
+    let max_chunk_sec = gemini_transcribe_tool_core.effective_max_chunk_seconds(opts, f.max_chunk_minutes)
+    let chunks = gemini_transcribe_tool_core.plan_chunks(duration, max_chunk_sec, f.overlap_seconds) catch {
+        e => fail CliError { code: 1u8, message: e.message }
+    }
+    let config_json = gemini_transcribe_tool_core.build_transcription_config_json(opts)
+    let ext = gemini_core.file_extension(audio_path)
+    let eff_mime = if ext == ".m4a" { gemini_transcribe_tool_core.MIME_M4A } else { mime_type }
+    let base_call = ChunkCall {
+        api_key: key,
+        chunk_path: audio_path,
+        mime_type: eff_mime,
+        config_json: config_json,
+        model: f.model.clone(),
+        duration: duration,
+    }
+    let batch = run_chunk_batch(transcribe_client_config(), base_call, chunks, ext, mut warnings)?
+
+    let words = gemini_transcribe_tool_core.dedupe_overlap(batch.chunk_words, chunks)
+    let text = std.text.join(batch.text_parts, " ")
+    let rendered = gemini_transcribe_tool_core.render_transcript(f.format, text, words)
+    let cost = gemini_transcribe_tool_core.total_cost(batch.costs)
+
+    if f.output is .Some(out_p) {
+        let dest = expand_home(out_p)
+        write_text_file(dest, "${rendered.trim_end()}\n")?
+    }
+
+    TranscribeSummary {
+        text: text,
+        words: words,
+        rendered: rendered,
+        cost: cost,
+        duration: duration,
+        chunk_count: chunks.len(),
+        warnings: warnings,
+    }
+}
+
+pub fn run_dry_run(f: TranscribeFlags) -> CmdOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let audio_path = resolve_existing_audio(f.audio)?
+    let opts = to_core_options(f)
+    let max_chunk_sec = gemini_transcribe_tool_core.effective_max_chunk_seconds(opts, f.max_chunk_minutes)
+    let duration = probe_duration(audio_path)?
+    let chunks = gemini_transcribe_tool_core.plan_chunks(duration, max_chunk_sec, f.overlap_seconds) catch {
+        e => fail CliError { code: 1u8, message: e.message }
+    }
+    let est = gemini_transcribe_tool_core.estimate_dry_run_cost(chunks)
+    let max_min = (max_chunk_sec / 60.0 + 0.5).to_u64()
+    if f.json_output {
+        let dur_s = gemini_core.format_fixed(duration, 3u64)
+        let body = "{\"ok\":true,\"dry_run\":true,\"audio\":${gemini_core.json_quote(audio_path)},\"duration_seconds\":${dur_s},\"duration_clock\":${gemini_core.json_quote(gemini_transcribe_tool_core.format_short_clock(duration))},\"chunks\":${chunks.len()},\"max_chunk_minutes\":${max_min},\"cost\":${gemini_transcribe_tool_core.cost_to_json(est)}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(body) }
+    }
+    let lines: Vec<str> = [
+        "duration : ${gemini_transcribe_tool_core.format_short_clock(duration)}",
+        "chunks   : ${chunks.len()} of max ${max_min} min",
+        "${est.format()} (audio input only)",
+    ]
+    CmdOutcome { stderr: std.text.join(lines, "\n") }
+}
+
+pub fn cmd_transcribe(args: [str], verbose: u8) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let f = parse_transcribe_flags(args, verbose)?
+    if f.show_help {
+        return CmdOutcome { stdout: transcribe_help_text() }
+    }
+    if f.dry_run {
+        return run_dry_run(f)?
+    }
+    let has_output_file = f.output.is_some()
+    let summary = execute_transcription(f)?
+    let err_lines: Vec<str> = []
+    if verbose > 0u8 {
+        let wi: u64 = 0u64
+        while wi < summary.warnings.len() {
+            err_lines.push(summary.warnings[wi].clone())
+            wi = wi + 1u64
+        }
+    }
+    err_lines.push(summary.cost.format())
+    let out_str = if has_output_file { "" } else { summary.rendered.trim_end() }
+    CmdOutcome {
+        stdout: out_str,
+        stderr: std.text.join(err_lines, "\n"),
+    }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    if args[0u64] == "generate" {
+        if args.len() < 2u64 || args[1u64] == "--help" || args[1u64] == "-h" {
+            return CmdOutcome { stdout: completion_generate_help_text() }
+        }
+        let script = gemini_transcribe_tool_core.completion_script(args[1u64]) catch {
+            e => fail CliError { code: 2u8, message: e.message }
+        }
+        return CmdOutcome { stdout: script.trim_end() }
+    }
+    fail CliError { code: 2u8, message: "unknown completion subcommand '${args[0u64]}' (expected 'generate')" }
+}
+
+pub fn cmd_list_languages(args: [str]) -> CmdOutcome {
+    let langs = gemini_transcribe_tool_core.all_language_codes()
+    if has_json_flag(args) {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(std.json.encode(langs)) }
+    }
+    CmdOutcome { stdout: std.text.join(langs, "\n") }
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-transcribe-tool — Native Blood CLI & MCP server for Gemini 3.5 Transcribe
+
+Usage:
+  gemini-transcribe-tool [OPTIONS] COMMAND [ARGS]...
+
+Options:
+  -v, --verbose    Enable verbose diagnostics (-v, -vv, -vvv)
+  --version        Show version and exit
+  --telemetry      Accepted for compatibility (no-op)
+  -h, --help       Show this help and exit
+
+Commands:
+  transcribe       Transcribe an audio file with Gemini 3.5 Transcribe
+  completion       Generate shell completion scripts (bash/zsh/fish/powershell/pwsh)
+  list-languages   List all 82 supported BCP-47 language codes
+  guide            Print 1-screen agent cheat sheet
+  mcp              Run native stdio MCP server with warm HTTP/TLS pool
+
+Examples:
+  gemini-transcribe-tool transcribe audio.m4a
+  gemini-transcribe-tool transcribe -l nl-NL -f srt -o podcast.srt podcast.m4a
+  gemini-transcribe-tool transcribe --timestamps -f json meeting.m4a
+  gemini-transcribe-tool transcribe --dry-run long-show.m4a
+"""
+}
+
+pub fn transcribe_help_text() -> str {
+    """
+Usage: gemini-transcribe-tool transcribe [OPTIONS] AUDIO
+
+Transcribe an audio file with Gemini 3.5 Transcribe.
+
+Chunks audio longer than the API limit into overlapping pieces, uploads each
+chunk via the Files API, merges word-level results and reports the cost on
+stderr. Diarization and word timestamps require verbatim mode. Reads
+GEMINI_API_KEY (or GOOGLE_API_KEY) from the environment.
+
+Options:
+  -l, --language CODE          BCP-47 language hint (repeatable; omit for auto-detect)
+  -V, --vocabulary TERM        Custom vocabulary term (repeatable, max 1000)
+  -m, --mode verbatim|smart    verbatim keeps fillers; smart cleans up [default: verbatim]
+  --diarization / --no-diarization
+                               Label words with speaker ids (verbatim only) [default: on]
+  --timestamps / --no-timestamps
+                               Emit word-level start/end offsets (verbatim only) [default: off]
+  -f, --format FORMAT          text, json, srt, vtt, or markdown [default: text]
+  --json                       Emit structured JSON output (and JSON errors)
+  -o, --output PATH            Write transcript to file instead of stdout
+  --model ID                   Transcribe model id [default: gemini-3.5-transcribe]
+  --max-chunk-minutes FLOAT    Override max chunk length in minutes (API cap: 60/30 min)
+  --overlap-seconds FLOAT      Overlap between chunks in seconds [default: 30.0]
+  --dry-run                    Probe duration and report chunk plan + estimated cost only
+  --api-key KEY                Override GEMINI_API_KEY / GOOGLE_API_KEY
+  -h, --help                   Show this help and exit
+
+Examples:
+  gemini-transcribe-tool transcribe audio.m4a
+  gemini-transcribe-tool transcribe -l nl-NL -f srt -o podcast.srt podcast.m4a
+  gemini-transcribe-tool transcribe --timestamps -f json meeting.m4a
+  gemini-transcribe-tool transcribe --mode smart --no-diarization lecture.m4a
+  gemini-transcribe-tool transcribe -V Kubernetes -V BigQuery ops.m4a
+  gemini-transcribe-tool transcribe --dry-run long-show.m4a
+"""
+}
+
+pub fn completion_help_text() -> str {
+    """
+Usage: gemini-transcribe-tool completion COMMAND [ARGS]...
+
+Generate shell completion scripts.
+
+Commands:
+  generate   Generate shell completion script (bash, zsh, fish, powershell, pwsh)
+"""
+}
+
+pub fn completion_generate_help_text() -> str {
+    """
+Usage: gemini-transcribe-tool completion generate <SHELL>
+
+Supported shells: bash, zsh, fish, powershell, pwsh.
+
+Examples:
+  eval "$(gemini-transcribe-tool completion generate zsh)"
+  eval "$(gemini-transcribe-tool completion generate bash)"
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-transcribe-tool — Agent Cheat Sheet
+==========================================
+Auth     : GEMINI_API_KEY (preferred) or GOOGLE_API_KEY env var, or --api-key
+Model    : gemini-3.5-transcribe via Interactions API (/v1beta/interactions) + Files API
+Chunking : Auto-chunks >58 min (plain) or >28 min (diarization/timestamps/smart), 30s overlap
+Formats  : text (default), json, srt, vtt, markdown (--json enables structured JSON errors)
+Modes    : verbatim (default; supports --diarization & --timestamps), smart (cleaned copy;
+           pass --no-diarization when using --mode smart)
+Exit     : 0 = success, 1 = runtime/file/API/ffmpeg error, 2 = invalid options/usage
+Commands : transcribe, completion generate <shell>, list-languages, guide, mcp
+MCP      : Run 'gemini-transcribe-tool mcp' for warm-TLS stdio tools:
+           transcribe_audio, transcribe_dry_run, list_languages
+"""
+}

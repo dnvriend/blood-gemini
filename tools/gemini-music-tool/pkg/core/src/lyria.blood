@@ -1,0 +1,219 @@
+/// Pure Lyria Interactions API validation, payload construction, and response parsing.
+namespace gemini_music_tool_core
+
+/// Validate model, format, media input counts, and multi-turn combinations.
+/// Returns `Some(error_message)` on invalid combinations, or `None` when valid.
+pub fn validate_generation_options(
+    model: Model,
+    audio_format: AudioFormat,
+    image_count: u64,
+    audio_count: u64,
+    previous_interaction_id: Option<str>,
+) -> Option<str> {
+    if image_count > MAX_INPUT_IMAGES {
+        return .Some("at most ${MAX_INPUT_IMAGES} images per prompt")
+    }
+    if image_count > 0u64 && model == .Lyria4 {
+        return .Some("image input is not supported on ${LYRIA_4_MODEL}; use --model ${SONG_MODEL} for image-to-music")
+    }
+    if audio_count > 0u64 && model != .Lyria4 {
+        return .Some("instrumental audio input is only supported on ${LYRIA_4_MODEL}")
+    }
+    let has_prev = match previous_interaction_id {
+        .Some(id) => !id.is_empty(),
+        .None => false,
+    }
+    if has_prev && model != .Lyria4 {
+        return .Some("multi-turn editing is only supported on ${LYRIA_4_MODEL}")
+    }
+    if audio_format == .Wav && model == .Clip {
+        return .Some("wav output is not supported on ${CLIP_MODEL} (always mp3)")
+    }
+    .None
+}
+
+/// Combine a style prompt with optional custom lyrics into one prompt string.
+pub fn combine_prompt(prompt: str, lyrics: Option<str>) -> str {
+    if lyrics is .Some(raw) {
+        if !raw.is_empty() {
+            let trimmed = raw.trim()
+            return "${prompt}\n\nUse the following lyrics:\n\n${trimmed}\n"
+        }
+    }
+    prompt.clone()
+}
+
+/// Build a `POST /v1beta/interactions` JSON payload string (compact JSON).
+pub fn build_interaction_payload(
+    model: Model,
+    parts: [InputPart],
+    audio_format: Option<AudioFormat>,
+    previous_interaction_id: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    gemini_core.push_json_str(mut out, model.as_str())
+    out.push_str(",\"input\":[")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_str(",") }
+        match parts[i] {
+            .Text { text } => {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                gemini_core.push_json_str(mut out, text)
+                out.push_str("}")
+            }
+            .Image { data, mime_type } => {
+                out.push_str("{\"type\":\"image\",\"data\":")
+                gemini_core.push_json_str(mut out, data)
+                out.push_str(",\"mime_type\":")
+                gemini_core.push_json_str(mut out, mime_type)
+                out.push_str("}")
+            }
+            .AudioUri { uri, mime_type } => {
+                out.push_str("{\"type\":\"audio\",\"uri\":")
+                gemini_core.push_json_str(mut out, uri)
+                out.push_str(",\"mime_type\":")
+                gemini_core.push_json_str(mut out, mime_type)
+                out.push_str("}")
+            }
+        }
+        i = i + 1u64
+    }
+    out.push_str("]")
+    if previous_interaction_id is .Some(prev) {
+        if !prev.is_empty() {
+            out.push_str(",\"previous_interaction_id\":")
+            gemini_core.push_json_str(mut out, prev)
+        }
+    }
+    if audio_format is .Some(fmt) {
+        if fmt == .Wav {
+            out.push_str(",\"response_format\":{\"type\":\"audio\",\"mime_type\":\"audio/wav\"}")
+        }
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn find_audio_in_items_rev(items: std.json.Value) -> Option<AudioBlock> {
+    if !items.is_array() || items.len() == 0u64 { return .None }
+    let idx = items.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if items.at_view(idx) is .Some(item) {
+            if str_field(item, "type") == .Some("audio") {
+                let mime = str_field(item, "mime_type") ?? (str_field(item, "mimeType") ?? "")
+                let data = str_field(item, "data") ?? ""
+                return .Some(AudioBlock { mime_type: mime, data: data })
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_audio_from_step(step: std.json.Value) -> Option<AudioBlock> {
+    if str_field(step, "type") != .Some("model_output") { return .None }
+    match step.get_view("content") {
+        .Some(content) => find_audio_in_items_rev(content),
+        .None => .None,
+    }
+}
+
+/// Extract the last audio block from `steps[] -> model_output -> content[]` (or `outputs[]` fallback).
+pub fn extract_audio_block(response: std.json.Value) -> AudioBlock fails { gemini_core.GeminiError } {
+    if response.get_view("steps") is .Some(steps) {
+        if steps.is_array() {
+            let si = steps.len()
+            while si > 0u64 {
+                si = si - 1u64
+                if steps.at_view(si) is .Some(step) {
+                    if extract_audio_from_step(step) is .Some(block) {
+                        return block
+                    }
+                }
+            }
+        }
+    }
+    if response.get_view("outputs") is .Some(outputs) {
+        if find_audio_in_items_rev(outputs) is .Some(block) {
+            return block
+        }
+    }
+    fail gemini_core.GeminiError {
+        kind: .Protocol,
+        message: "No audio found in interaction response.",
+    }
+}
+
+/// Decode base64 audio bytes from a raw Interactions API response.
+pub fn extract_audio_bytes(response: std.json.Value) -> Vec<u8> fails { gemini_core.GeminiError } {
+    let block = extract_audio_block(response)?
+    if block.data.is_empty() {
+        fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "Interaction response carries no inline audio data.",
+        }
+    }
+    gemini_core.decode_base64(block.data)?
+}
+
+priv fn collect_text_items(items: std.json.Value, mut out: Vec<str>) {
+    if !items.is_array() { return }
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items.at_view(i) is .Some(item) {
+            if str_field(item, "type") == .Some("text") {
+                if str_field(item, "text") is .Some(t) {
+                    out.push(t)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Return generated lyrics and song-structure text blocks joined by newlines.
+pub fn extract_lyrics(response: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if response.get_view("steps") is .Some(steps) {
+        if steps.is_array() {
+            let i: u64 = 0u64
+            while i < steps.len() {
+                if steps.at_view(i) is .Some(step) {
+                    if str_field(step, "type") == .Some("model_output") {
+                        if step.get_view("content") is .Some(content) {
+                            collect_text_items(content, mut parts)
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if parts.is_empty() {
+        if response.get_view("outputs") is .Some(outputs) {
+            collect_text_items(outputs, mut parts)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn interaction_field_str(response: std.json.Value, key: str) -> str {
+    str_field(response, key) ?? "?"
+}
+
+/// Render a one-line human summary of an interaction response.
+pub fn interaction_summary(response: std.json.Value) -> str {
+    let id = interaction_field_str(response, "id")
+    let status = interaction_field_str(response, "status")
+    let model = interaction_field_str(response, "model")
+    "id=${id} status=${status} model=${model}"
+}

@@ -1,0 +1,230 @@
+/// Pure Gemini TTS generateContent payload builders and response audio/usage extractors.
+namespace gemini_tts_tool_core
+
+pub fn build_single_voice_payload(
+    text: str,
+    voice: str,
+    model: str,
+    style: Option<str>,
+) -> str fails { TtsError } {
+    let valid_voice = validate_voice(voice)?
+    let valid_model = validate_model(model)?
+    if text.trim().is_empty() {
+        fail TtsError {
+            message: "Text cannot be empty.\n\nWhat to do:\n  Provide text via positional arg, --input, or --stdin.",
+        }
+    }
+    let has_style = match style {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    let style_str = match style {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let is_38 = valid_model.contains("3.8")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":[{\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut out, text)
+    if is_38 && has_style {
+        out.push_str(",\"speechMetadata\":{\"style\":")
+        gemini_core.push_json_str(mut out, style_str)
+        out.push_str("}")
+    }
+    out.push_str("}]}]")
+    if !is_38 && has_style {
+        out.push_str(",\"systemInstruction\":{\"parts\":[{\"text\":")
+        gemini_core.push_json_str(mut out, style_str)
+        out.push_str("}]}")
+    }
+    out.push_str(",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":")
+    gemini_core.push_json_str(mut out, valid_voice)
+    out.push_str("}}}}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_dialogue(dialogue: str) -> (Vec<str>, Vec<(str, str)>) fails { TtsError } {
+    if dialogue.trim().is_empty() {
+        fail TtsError {
+            message: "Dialogue cannot be empty.\n\nFormat your dialogue file as:\n  Host: Welcome to today's show!\n  Guest: Thanks for having me!",
+        }
+    }
+    let raw_lines = dialogue.lines()
+    let speaker_set = Set.new<str>()
+    let turns: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    while i < raw_lines.len() {
+        let line = raw_lines[i].trim()
+        if !line.is_empty() {
+            let colon_opt: Option<u64> = try {
+                Option.Some(line.find(":")?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            if colon_opt is .Some(c) {
+                let spk = line[0u64..c].trim()
+                let utt = line[(c + 1u64)..line.len()].trim()
+                if !spk.is_empty() {
+                    let _ = speaker_set.insert(spk.clone())
+                    if !utt.is_empty() {
+                        turns.push((spk, utt))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let speakers: Vec<str> = []
+    let sv = speaker_set.items_view()
+    let si: u64 = 0u64
+    while si < sv.len() {
+        speakers.push(sv[si].clone())
+        si = si + 1u64
+    }
+    speakers.sort()
+    if speakers.len() < 2u64 {
+        let detected = if speakers.len() == 1u64 {
+            "Only 1 speaker detected: ${speakers[0u64]}"
+        } else {
+            "No speakers detected"
+        }
+        fail TtsError {
+            message: "Multi-voice requires at least 2 speakers. ${detected}\n\nEach line must start with 'SpeakerName:' followed by their dialogue.",
+        }
+    }
+    if speakers.len() > 2u64 {
+        let joined = std.text.join(speakers, ", ")
+        fail TtsError {
+            message: "Gemini TTS multi-voice supports up to 2 speakers. Found ${speakers.len()}: ${joined}",
+        }
+    }
+    (speakers, turns)
+}
+
+pub struct MultiVoiceRequest {
+    pub dialogue: str
+    pub speaker1_voice: str
+    pub speaker2_voice: str
+    pub model: str
+    pub style: Option<str> = .None
+}
+
+pub fn build_multi_voice_payload(req: MultiVoiceRequest) -> str fails { TtsError } {
+    let v1 = validate_voice(req.speaker1_voice)?
+    let v2 = validate_voice(req.speaker2_voice)?
+    let valid_model = validate_model(req.model)?
+    let (speakers, turns) = parse_dialogue(req.dialogue)?
+    let has_style = match req.style {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    let style_str = match req.style {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let is_38 = valid_model.contains("3.8")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":[{\"parts\":[")
+    if is_38 {
+        let i: u64 = 0u64
+        while i < turns.len() {
+            if i > 0u64 { out.push_str(",") }
+            let (spk, utt) = turns[i]
+            out.push_str("{\"text\":")
+            gemini_core.push_json_str(mut out, utt)
+            out.push_str(",\"speechMetadata\":{\"speaker\":")
+            gemini_core.push_json_str(mut out, spk)
+            if has_style {
+                out.push_str(",\"style\":")
+                gemini_core.push_json_str(mut out, style_str)
+            }
+            out.push_str("}}")
+            i = i + 1u64
+        }
+    } else {
+        let prompt = if has_style { "${style_str}\n\n${req.dialogue}" } else { req.dialogue.clone() }
+        out.push_str("{\"text\":")
+        gemini_core.push_json_str(mut out, prompt)
+        out.push_str("}")
+    }
+    out.push_str("]}],\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"multiSpeakerVoiceConfig\":{\"speakerVoiceConfigs\":[{\"speaker\":")
+    gemini_core.push_json_str(mut out, speakers[0u64])
+    out.push_str(",\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":")
+    gemini_core.push_json_str(mut out, v1)
+    out.push_str("}}},{\"speaker\":")
+    gemini_core.push_json_str(mut out, speakers[1u64])
+    out.push_str(",\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":")
+    gemini_core.push_json_str(mut out, v2)
+    out.push_str("}}}]}}}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn extract_usage(response: std.json.Value, model: str) -> Option<SynthesisUsage> {
+    let meta = match response.get_view("usageMetadata") {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if !meta.is_object() { return .None }
+    let in_tok = match meta.get_view("promptTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let out_tok = match meta.get_view("candidatesTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    .Some(SynthesisUsage {
+        model: model.clone(),
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        estimated_cost_usd: estimate_cost_usd(model, in_tok, out_tok),
+    })
+}
+
+pub fn extract_audio_and_usage(
+    response: std.json.Value,
+    model: str,
+) -> (Vec<u8>, Option<SynthesisUsage>) fails { TtsError } {
+    let cands = match response.get_view("candidates") {
+        .Some(c) => c,
+        .None => fail TtsError { message: "No audio generated - empty response from API" },
+    }
+    if !cands.is_array() || cands.len() == 0u64 {
+        fail TtsError { message: "No audio generated - empty response from API" }
+    }
+    let cand0 = match cands.at_view(0u64) {
+        .Some(c) => c,
+        .None => fail TtsError { message: "No content in response" },
+    }
+    let content = match cand0.get_view("content") {
+        .Some(c) => c,
+        .None => fail TtsError { message: "No content in response" },
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p,
+        .None => fail TtsError { message: "No content in response" },
+    }
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            let inline = match part.get_view("inlineData") {
+                .Some(id) => Option.Some(id),
+                .None => part.get_view("inline_data"),
+            }
+            if inline is .Some(id) {
+                if id.get_view("data") is .Some(dv) {
+                    if dv.as_str() is .Some(b64) {
+                        if !b64.is_empty() {
+                            let raw = gemini_core.decode_base64(b64) catch {
+                                e => fail TtsError { message: "Failed to decode audio base64: ${e.message}" }
+                            }
+                            return (raw, extract_usage(response, model))
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    fail TtsError { message: "No audio data found in response" }
+}

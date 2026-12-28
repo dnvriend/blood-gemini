@@ -1,0 +1,404 @@
+/// Pure Gemini generateContent Google Search grounding payload builder, extractor, inline citations, and formatters.
+namespace gemini_google_search_tool_core
+
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    pub add_citations: bool = false
+    pub include_metadata: bool = false
+}
+
+pub fn build_grounding_payload(prompt: str) -> str fails { SearchError } {
+    let valid = validate_prompt_text(.Some(prompt.clone()))?
+    let out = std.bytes.Bytes.with_capacity(valid.len() + 96u64)
+    out.push_str("{\"contents\":[{\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut out, valid)
+    out.push_str("}]}],\"tools\":[{\"google_search\":{}}]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn get_either_view(obj: std.json.Value, camel: str, snake: str) -> Option<view std.json.Value> {
+    match obj.get_view(camel) {
+        .Some(v) => .Some(v),
+        .None => obj.get_view(snake),
+    }
+}
+
+priv fn get_str_field(obj: std.json.Value, key: str) -> str {
+    let field = match obj.get_view(key) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    match field.as_str() {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn get_either_u64(obj: std.json.Value, camel: str, snake: str) -> u64 {
+    match get_either_view(obj, camel, snake) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn extract_response_text(cand: std.json.Value) -> str {
+    let content = match cand.get_view("content") {
+        .Some(c) => c,
+        .None => return "",
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p,
+        .None => return "",
+    }
+    if !parts.is_array() { return "" }
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            out.push(get_str_field(part, "text"))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn citation_from_source(source: std.json.Value, one_based_index: u64) -> Option<Citation> {
+    let uri = get_str_field(source, "uri")
+    if uri.is_empty() { return .None }
+    .Some(Citation {
+        index: one_based_index,
+        uri: uri,
+        title: get_str_field(source, "title"),
+    })
+}
+
+priv fn parse_citation_chunk(chunk: std.json.Value, one_based_index: u64) -> Option<Citation> {
+    if chunk.get_view("web") is .Some(w) {
+        if w.is_object() {
+            return citation_from_source(w, one_based_index)
+        }
+    }
+    citation_from_source(chunk, one_based_index)
+}
+
+priv fn extract_citations(meta: std.json.Value) -> Vec<Citation> {
+    let citations: Vec<Citation> = []
+    let chunks = match get_either_view(meta, "groundingChunks", "grounding_chunks") {
+        .Some(c) => c,
+        .None => return citations,
+    }
+    if !chunks.is_array() { return citations }
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        if chunks.at_view(i) is .Some(chunk) {
+            if parse_citation_chunk(chunk, i + 1u64) is .Some(cit) {
+                citations.push(cit)
+            }
+        }
+        i = i + 1u64
+    }
+    citations
+}
+
+priv fn extract_web_queries(meta: std.json.Value) -> Vec<str> {
+    let queries: Vec<str> = []
+    let arr = match get_either_view(meta, "webSearchQueries", "web_search_queries") {
+        .Some(a) => a,
+        .None => return queries,
+    }
+    if !arr.is_array() { return queries }
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(q) {
+                queries.push(q.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    queries
+}
+
+priv fn parse_u64_array(arr: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !arr.is_array() { return out }
+    let j: u64 = 0u64
+    while j < arr.len() {
+        if arr.at_view(j) is .Some(idx_v) {
+            if idx_v.as_u64() is .Some(idx_n) {
+                out.push(idx_n)
+            }
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn parse_support_item(support: std.json.Value) -> Option<GroundingSegment> {
+    let seg = match support.get_view("segment") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if !seg.is_object() { return .None }
+    let indices = match get_either_view(support, "groundingChunkIndices", "grounding_chunk_indices") {
+        .Some(ci) => parse_u64_array(ci),
+        .None => [],
+    }
+    .Some(GroundingSegment {
+        start_index: get_either_u64(seg, "startIndex", "start_index"),
+        end_index: get_either_u64(seg, "endIndex", "end_index"),
+        text: get_str_field(seg, "text"),
+        chunk_indices: indices,
+    })
+}
+
+priv fn extract_supports(meta: std.json.Value) -> Vec<GroundingSegment> {
+    let segments: Vec<GroundingSegment> = []
+    let arr = match get_either_view(meta, "groundingSupports", "grounding_supports") {
+        .Some(a) => a,
+        .None => return segments,
+    }
+    if !arr.is_array() { return segments }
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(support) {
+            if parse_support_item(support) is .Some(seg) {
+                segments.push(seg)
+            }
+        }
+        i = i + 1u64
+    }
+    segments
+}
+
+pub fn extract_search_response(doc: std.json.Value) -> SearchResponse fails { SearchError } {
+    let cands = match doc.get_view("candidates") {
+        .Some(c) => c,
+        .None => return SearchResponse {
+            response_text: "",
+            citations: [],
+            web_search_queries: [],
+            grounding_segments: [],
+        },
+    }
+    if !cands.is_array() || cands.len() == 0u64 {
+        return SearchResponse {
+            response_text: "",
+            citations: [],
+            web_search_queries: [],
+            grounding_segments: [],
+        }
+    }
+    let cand0 = match cands.at_view(0u64) {
+        .Some(c) => c,
+        .None => fail SearchError { message: "Empty candidate list in Gemini response" },
+    }
+    let response_text = extract_response_text(cand0)
+    match get_either_view(cand0, "groundingMetadata", "grounding_metadata") {
+        .Some(meta) => {
+            if meta.is_object() {
+                SearchResponse {
+                    response_text: response_text,
+                    citations: extract_citations(meta),
+                    web_search_queries: extract_web_queries(meta),
+                    grounding_segments: extract_supports(meta),
+                }
+            } else {
+                SearchResponse {
+                    response_text: response_text,
+                    citations: [],
+                    web_search_queries: [],
+                    grounding_segments: [],
+                }
+            }
+        }
+        .None => SearchResponse {
+            response_text: response_text,
+            citations: [],
+            web_search_queries: [],
+            grounding_segments: [],
+        },
+    }
+}
+
+priv fn find_citation_uri(citations: [Citation], index: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < citations.len() {
+        if citations[i].index == index {
+            return .Some(citations[i].uri.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn snap_utf8_boundary(s: str, raw_pos: u64) -> u64 {
+    let len = s.len()
+    let pos = if raw_pos > len { len } else { raw_pos }
+    while pos < len && (s.byte(pos) & 0xC0u8) == 0x80u8 {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn sort_segment_indices_desc(segments: [GroundingSegment]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < segments.len() {
+        order.push(i)
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let key_idx = order[a]
+        let key_end = segments[key_idx].end_index
+        let b = a
+        while b > 0u64 && segments[order[b - 1u64]].end_index < key_end {
+            order[b] = order[b - 1u64]
+            b = b - 1u64
+        }
+        order[b] = key_idx
+        a = a + 1u64
+    }
+    order
+}
+
+/// Insert inline markdown citation links `[1](uri1), [2](uri2)` at each segment's `end_index`.
+pub fn add_inline_citations(
+    response_text: str,
+    segments: [GroundingSegment],
+    citations: [Citation],
+) -> str {
+    if segments.is_empty() || citations.is_empty() {
+        return response_text.clone()
+    }
+    let order = sort_segment_indices_desc(segments)
+    let text = response_text.clone()
+    let i: u64 = 0u64
+    while i < order.len() {
+        let seg = segments[order[i]]
+        if !seg.chunk_indices.is_empty() {
+            let links: Vec<str> = []
+            let j: u64 = 0u64
+            while j < seg.chunk_indices.len() {
+                let cit_idx = seg.chunk_indices[j] + 1u64
+                if find_citation_uri(citations, cit_idx) is .Some(uri) {
+                    links.push("[${cit_idx}](${uri})")
+                }
+                j = j + 1u64
+            }
+            if !links.is_empty() {
+                let cit_str = std.text.join(links, ", ")
+                let pos = snap_utf8_boundary(text, seg.end_index)
+                let prefix = text[0u64..pos]
+                let suffix = text[pos..text.len()]
+                text = "${prefix}${cit_str}${suffix}"
+            }
+        }
+        i = i + 1u64
+    }
+    text
+}
+
+pub fn format_response_text(resp: SearchResponse, add_citations: bool) -> str {
+    let body = if add_citations && !resp.grounding_segments.is_empty() {
+        add_inline_citations(resp.response_text, resp.grounding_segments, resp.citations)
+    } else {
+        resp.response_text.clone()
+    }
+    if resp.citations.is_empty() {
+        return body
+    }
+    let lines: Vec<str> = [body, "", "## Citations", ""]
+    let i: u64 = 0u64
+    while i < resp.citations.len() {
+        let c = resp.citations[i]
+        let label = if c.title.is_empty() { c.uri } else { c.title }
+        lines.push("${c.index}. [${label}](${c.uri})")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn push_citations_array(mut out: std.bytes.Bytes, citations: [Citation]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < citations.len() {
+        if i > 0u64 { out.push_str(",") }
+        let c = citations[i]
+        out.push_str("{\"index\":${c.index},\"uri\":")
+        gemini_core.push_json_str(mut out, c.uri)
+        out.push_str(",\"title\":")
+        gemini_core.push_json_str(mut out, c.title)
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn push_grounding_metadata(mut out: std.bytes.Bytes, resp: SearchResponse) {
+    out.push_str("{")
+    let first = true
+    if !resp.web_search_queries.is_empty() {
+        first = false
+        out.push_str("\"web_search_queries\":[")
+        let i: u64 = 0u64
+        while i < resp.web_search_queries.len() {
+            if i > 0u64 { out.push_str(",") }
+            gemini_core.push_json_str(mut out, resp.web_search_queries[i])
+            i = i + 1u64
+        }
+        out.push_str("]")
+    }
+    if !resp.citations.is_empty() {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("\"grounding_chunks\":")
+        push_citations_array(mut out, resp.citations)
+    }
+    if !resp.grounding_segments.is_empty() {
+        if !first { out.push_str(",") }
+        out.push_str("\"grounding_supports\":[")
+        let i: u64 = 0u64
+        while i < resp.grounding_segments.len() {
+            if i > 0u64 { out.push_str(",") }
+            let seg = resp.grounding_segments[i]
+            out.push_str("{\"segment\":{\"start_index\":${seg.start_index},\"end_index\":${seg.end_index},\"text\":")
+            gemini_core.push_json_str(mut out, seg.text)
+            out.push_str("},\"grounding_chunk_indices\":[")
+            let j: u64 = 0u64
+            while j < seg.chunk_indices.len() {
+                if j > 0u64 { out.push_str(",") }
+                out.push_str("${seg.chunk_indices[j]}")
+                j = j + 1u64
+            }
+            out.push_str("]}")
+            i = i + 1u64
+        }
+        out.push_str("]")
+    }
+    out.push_str("}")
+}
+
+pub fn format_response_json(resp: SearchResponse, options: FormatOptions) -> str {
+    let body = if options.add_citations && !resp.grounding_segments.is_empty() {
+        add_inline_citations(resp.response_text, resp.grounding_segments, resp.citations)
+    } else {
+        resp.response_text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("{\"response_text\":")
+    gemini_core.push_json_str(mut out, body)
+    if !resp.citations.is_empty() {
+        out.push_str(",\"citations\":")
+        push_citations_array(mut out, resp.citations)
+    }
+    let has_meta = !resp.web_search_queries.is_empty() || !resp.citations.is_empty() || !resp.grounding_segments.is_empty()
+    if options.include_metadata && has_meta {
+        out.push_str(",\"grounding_metadata\":")
+        push_grounding_metadata(mut out, resp)
+    }
+    out.push_str("}")
+    let compact = out.to_str() ?? "{}"
+    gemini_core.dump_json_pretty(compact)
+}

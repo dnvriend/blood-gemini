@@ -1,0 +1,277 @@
+/// Pure Gemini 3.5 Transcribe Interactions API request builders, validation, and response parsers.
+namespace gemini_transcribe_tool_core
+
+pub fn validate_options(options: TranscribeOptions) -> Vec<str> {
+    let errors: Vec<str> = []
+    if options.mode == .Smart && options.diarization {
+        errors.push("smart mode cannot be combined with speaker diarization")
+    }
+    if options.mode == .Smart && options.timestamps {
+        errors.push("smart mode cannot be combined with word-level timestamps")
+    }
+    if options.vocabulary.len() > MAX_VOCABULARY_TERMS {
+        errors.push("custom_vocabulary supports at most ${MAX_VOCABULARY_TERMS} terms, got ${options.vocabulary.len()}")
+    }
+    errors
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(",") }
+        gemini_core.push_json_str(mut out, items[i])
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+pub fn build_transcription_config_json(options: TranscribeOptions) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{")
+    let first = true
+    if !options.language_codes.is_empty() {
+        b.push_str("\"language_codes\":")
+        push_json_str_array(mut b, options.language_codes)
+        first = false
+    }
+    if !options.vocabulary.is_empty() {
+        if !first { b.push_str(",") }
+        b.push_str("\"custom_vocabulary\":")
+        push_json_str_array(mut b, options.vocabulary)
+        first = false
+    }
+    if !first { b.push_str(",") }
+    match options.mode {
+        .Smart => b.push_str("\"mode\":\"smart\""),
+        .Verbatim => {
+            b.push_str("\"mode\":{\"type\":\"verbatim\"")
+            if options.diarization {
+                b.push_str(",\"diarization_mode\":\"speaker\"")
+            }
+            if options.timestamps {
+                b.push_str(",\"timestamp_granularities\":[\"word\"]")
+            }
+            b.push_str("}")
+        }
+    }
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn build_interaction_request_json(req: InteractionRequest) -> str {
+    let b = std.bytes.Bytes.with_capacity(req.config_json.len() + 256u64)
+    b.push_str("{\"model\":")
+    gemini_core.push_json_str(mut b, req.model)
+    b.push_str(",\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"audio\",\"uri\":")
+    gemini_core.push_json_str(mut b, req.uri)
+    b.push_str(",\"mime_type\":")
+    gemini_core.push_json_str(mut b, req.mime_type)
+    b.push_str("}]}],\"generation_config\":{\"transcription_config\":")
+    b.push_str(req.config_json)
+    b.push_str("}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn parse_offset(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let cleaned = if trimmed.ends_with("s") {
+        trimmed[0u64..(trimmed.len() - 1u64)].trim()
+    } else {
+        trimmed
+    }
+    if cleaned.is_empty() { return .None }
+    let parsed = std.num.parse_f64(cleaned) catch { std.Malformed { .. } => return .None }
+    .Some(parsed)
+}
+
+priv fn get_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_offset_field(obj: std.json.Value, key: str) -> Option<f64> {
+    let val = match obj.get_view(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if val.as_str() is .Some(s) { return parse_offset(s) }
+    val.as_f64()
+}
+
+priv fn parse_word_annotation(ann: std.json.Value) -> Option<Word> {
+    let kind = get_str_field(ann, "type") ?? ""
+    if kind != "word_info" { return .None }
+    .Some(Word {
+        text: get_str_field(ann, "text") ?? "",
+        start: parse_offset_field(ann, "start_offset"),
+        end: parse_offset_field(ann, "end_offset"),
+        speaker: get_str_field(ann, "speaker"),
+    })
+}
+
+priv fn collect_item_annotations(item: std.json.Value, mut out: Vec<Word>) {
+    let anns = match item.get_view("annotations") {
+        .Some(v) => v,
+        .None => return,
+    }
+    let ai: u64 = 0u64
+    while ai < anns.len() {
+        if anns.at_view(ai) is .Some(ann) {
+            if parse_word_annotation(ann) is .Some(word) {
+                out.push(word)
+            }
+        }
+        ai = ai + 1u64
+    }
+}
+
+priv fn collect_annotations_from_content(content: std.json.Value, mut out: Vec<Word>) {
+    let ci: u64 = 0u64
+    while ci < content.len() {
+        if content.at_view(ci) is .Some(item) {
+            collect_item_annotations(item, mut out)
+        }
+        ci = ci + 1u64
+    }
+}
+
+pub fn extract_words(resp: std.json.Value) -> Vec<Word> {
+    let words: Vec<Word> = []
+    if resp.get_view("steps") is .Some(steps) {
+        let si: u64 = 0u64
+        while si < steps.len() {
+            if steps.at_view(si) is .Some(step) {
+                if step.get_view("content") is .Some(content) {
+                    collect_annotations_from_content(content, mut words)
+                }
+            }
+            si = si + 1u64
+        }
+    }
+    if words.is_empty() {
+        if resp.get_view("outputs") is .Some(outputs) {
+            collect_annotations_from_content(outputs, mut words)
+        }
+    }
+    words
+}
+
+priv fn collect_text_from_step_content(content: std.json.Value, mut rev_parts: Vec<str>, mut collecting: bool) -> bool {
+    let ci = content.len()
+    while ci > 0u64 {
+        ci = ci - 1u64
+        let item = match content.at_view(ci) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kind = get_str_field(item, "type") ?? ""
+        if kind == "text" {
+            collecting = true
+            rev_parts.push(get_str_field(item, "text") ?? "")
+        } else if collecting {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_text_from_steps(steps: std.json.Value) -> str {
+    let rev_parts: Vec<str> = []
+    let collecting = false
+    let si = steps.len()
+    while si > 0u64 {
+        si = si - 1u64
+        let step = match steps.at_view(si) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let st = get_str_field(step, "type") ?? ""
+        if st == "user_input" { break }
+        if st == "thought" { continue }
+        if st != "model_output" {
+            if collecting { break }
+            continue
+        }
+        if step.get_view("content") is .Some(content) {
+            if collect_text_from_step_content(content, mut rev_parts, mut collecting) { break }
+        }
+    }
+    if rev_parts.is_empty() { return "" }
+    let b = std.bytes.Bytes.new()
+    let i = rev_parts.len()
+    while i > 0u64 {
+        i = i - 1u64
+        b.push_str(rev_parts[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn extract_text_from_outputs(outputs: std.json.Value) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < outputs.len() {
+        if outputs.at_view(i) is .Some(item) {
+            let kind = get_str_field(item, "type") ?? ""
+            if kind == "text" {
+                if get_str_field(item, "text") is .Some(ts) { b.push_str(ts) }
+            }
+        }
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn extract_output_text(resp: std.json.Value) -> str {
+    if get_str_field(resp, "output_text") is .Some(s) {
+        if !s.is_empty() { return s }
+    }
+    if resp.get_view("steps") is .Some(steps) {
+        let from_steps = extract_text_from_steps(steps)
+        if !from_steps.is_empty() { return from_steps }
+    }
+    if resp.get_view("outputs") is .Some(outputs) {
+        return extract_text_from_outputs(outputs)
+    }
+    ""
+}
+
+priv fn read_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let v = match obj.get_view(key) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 { return .Some(n.to_u64()) }
+    }
+    .None
+}
+
+priv fn read_token_pair(obj: std.json.Value, in_key: str, out_key: str) -> Option<(u64, u64)> {
+    let inp = read_u64_field(obj, in_key)
+    let outp = read_u64_field(obj, out_key)
+    if inp is .Some(a) {
+        if outp is .Some(b) { return .Some((a, b)) }
+    }
+    .None
+}
+
+pub fn extract_usage(resp: std.json.Value) -> Option<(u64, u64)> {
+    if resp.get_view("usage") is .Some(u) {
+        if read_token_pair(u, "total_input_tokens", "total_output_tokens") is .Some(p) { return .Some(p) }
+    }
+    if resp.get_view("usage_metadata") is .Some(um) {
+        if read_token_pair(um, "prompt_token_count", "candidates_token_count") is .Some(p) { return .Some(p) }
+    }
+    if resp.get_view("usageMetadata") is .Some(um2) {
+        if read_token_pair(um2, "promptTokenCount", "candidatesTokenCount") is .Some(p) { return .Some(p) }
+    }
+    .None
+}

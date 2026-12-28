@@ -1,0 +1,82 @@
+/// CLI entrypoint for gemini-omni-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_omni_tool_cli
+
+priv fn is_verbose_flag(arg: str) -> bool {
+    if arg == "--verbose" || arg == "-v" || arg == "-vv" || arg == "-vvv" {
+        return true
+    }
+    false
+}
+
+pub fn dispatch_cli_with_poll(args: [str], poll_ms: i64) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if is_verbose_flag(a) || a == "--telemetry" {
+            idx = idx + 1u64
+            continue
+        }
+        if a == "--version" || a == "-V" {
+            return CmdOutcome { stdout: gemini_omni_tool_core.version_line() }
+        }
+        break
+    }
+    if idx >= args.len() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    let cmd = args[idx]
+    let rest = args[(idx + 1u64)..args.len()]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if cmd == "version" {
+        return CmdOutcome { stdout: gemini_omni_tool_core.version_line() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { stdout: guide_text() }
+    }
+    if cmd == "video" { return cmd_video(rest, poll_ms)? }
+    if cmd == "interactions" { return cmd_interactions(rest, poll_ms)? }
+    if cmd == "files" { return cmd_files(rest, poll_ms)? }
+    if cmd == "pricing" { return cmd_pricing(rest)? }
+    if cmd == "completion" { return cmd_completion(rest)? }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError {
+        message: "Unknown command '${cmd}' (run 'gemini-omni-tool --help' or 'gemini-omni-tool guide')",
+        code: 2u8,
+    }
+}
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    dispatch_cli_with_poll(args, DEFAULT_POLL_MS)?
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            0u8
+        } catch {
+            CliError { message, code } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                }
+                code
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blood": {
+      "command": "blood-mcp",
+      "args": []
+    },
+    "gemini-music-tool": {
+      "command": "gemini-music-tool",
+      "args": ["mcp"]
+    }
+  }
+}

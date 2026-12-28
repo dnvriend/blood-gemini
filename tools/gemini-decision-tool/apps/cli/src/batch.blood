@@ -1,0 +1,253 @@
+/// Concurrent batch evaluation over files/globs, CSV rows, and JSONL streams using Blood's pooled HTTP reactor.
+namespace gemini_decision_tool_cli
+
+pub struct BatchItem {
+    pub item_id: str
+    pub input_json: str
+}
+
+pub struct BatchItemResult {
+    pub id: str
+    pub verdict: str
+    pub error: Option<str>
+    pub checks: Vec<gemini_decision_tool_core.GateCheck>
+    pub answers_json: str
+    pub usage_json: str
+}
+
+pub fn batch_item_result_to_json(r: BatchItemResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    gemini_decision_tool_core.push_json_str(mut out, r.id)
+    out.push_str(",\"verdict\":")
+    gemini_decision_tool_core.push_json_str(mut out, r.verdict)
+    if r.error is .Some(err) {
+        out.push_str(",\"error\":")
+        gemini_decision_tool_core.push_json_str(mut out, err)
+        out.push_str(",\"checks\":[]}")
+        return out.to_str() ?? "{}"
+    }
+    out.push_str(",\"checks\":")
+    out.push_str(std.json.encode(r.checks))
+    out.push_str(",\"answers\":")
+    out.push_str(r.answers_json)
+    out.push_str(",\"usage\":")
+    out.push_str(r.usage_json)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn load_file_batch_item(
+    path: str,
+    kind_override: Option<str>,
+    resolution: Option<gemini_decision_tool_core.MediaResolution>,
+    upload: bool,
+    api_key: Option<str>,
+    prep: ImagePrepOptions,
+) -> BatchItem needs { http.Client, std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let kind = match kind_override {
+        .Some(k) => k,
+        .None => gemini_decision_tool_core.detect_file_kind(path),
+    }
+    if kind == "text" {
+        let text = read_text_or_err(path, "text file")?
+        return BatchItem {
+            item_id: path.clone(),
+            input_json: gemini_decision_tool_core.json_quote(text),
+        }
+    }
+    let blk = build_media_block_json(kind, path, resolution, upload, api_key, prep)?
+    BatchItem {
+        item_id: path.clone(),
+        input_json: gemini_decision_tool_core.blocks_array_json([blk]),
+    }
+}
+
+pub fn load_batch_items(
+    targets: [str],
+    csv_path: Option<str>,
+    id_column: Option<str>,
+    jsonl_source: Option<str>,
+    kind_override: Option<str>,
+    resolution: Option<gemini_decision_tool_core.MediaResolution>,
+    upload: bool,
+    api_key: Option<str>,
+    prep: ImagePrepOptions,
+) -> Vec<BatchItem> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ApiError } {
+    let items: Vec<BatchItem> = []
+    if csv_path is .Some(cp) {
+        if !path_is_file(cp) {
+            fail ApiError { message: "CSV file not found: ${cp}" }
+        }
+        let raw = std.sys.Fs.read(cp) catch {
+            e => fail ApiError { message: "failed to read CSV '${cp}': ${e}" }
+        }
+        let rows = gemini_decision_tool_core.parse_csv_items(raw, gemini_decision_tool_core.file_basename(cp), id_column) catch {
+            e => fail ApiError { message: e.message }
+        }
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            items.push(BatchItem {
+                item_id: rows[ri].item_id.clone(),
+                input_json: gemini_decision_tool_core.json_quote(rows[ri].input_text),
+            })
+            ri = ri + 1u64
+        }
+    }
+    if jsonl_source is .Some(js) {
+        let text = if js == "-" {
+            read_all_stdin()?
+        } else {
+            read_text_or_err(js, "JSONL")?
+        }
+        let rows = gemini_decision_tool_core.parse_jsonl_items(text, js) catch {
+            e => fail ApiError { message: e.message }
+        }
+        let ji: u64 = 0u64
+        while ji < rows.len() {
+            items.push(BatchItem {
+                item_id: rows[ji].item_id.clone(),
+                input_json: gemini_decision_tool_core.json_quote(rows[ji].input_text),
+            })
+            ji = ji + 1u64
+        }
+    }
+    let paths = expand_target_paths(targets)
+    let pi: u64 = 0u64
+    while pi < paths.len() {
+        items.push(load_file_batch_item(paths[pi], kind_override, resolution, upload, api_key, prep)?)
+        pi = pi + 1u64
+    }
+    items
+}
+
+pub fn run_batch(
+    items: [BatchItem],
+    model: gemini_decision_tool_core.Model,
+    questions_json: str,
+    rules_val: std.json.Value,
+    api_key: str,
+    concurrency: u64,
+) -> Vec<BatchItemResult> needs { http.Client } {
+    let n = items.len()
+    let valid_reqs: Vec<http.ClientRequest> = []
+    let req_index_for_item: Vec<i64> = []
+    let pre_errors: Vec<Option<str>> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let payload = gemini_decision_tool_core.build_decision_payload_json(model, items[i].input_json, questions_json)
+        let val_err = gemini_decision_tool_core.validate_decision_payload_json(payload)
+        if val_err is .Some(err) {
+            req_index_for_item.push(-1)
+            pre_errors.push(.Some(err))
+        } else {
+            let built: Result<http.ClientRequest, str> = try {
+                Result.Ok(build_decision_request(api_key, payload)?)
+            } catch {
+                ApiError { message } => Result.Err(message)
+            }
+            match built {
+                .Ok(req) => {
+                    req_index_for_item.push(valid_reqs.len().to_i64())
+                    valid_reqs.push(req)
+                    pre_errors.push(.None)
+                }
+                .Err(msg) => {
+                    req_index_for_item.push(-1)
+                    pre_errors.push(.Some(msg))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let eff_conc = if concurrency < 1u64 { 1u64 } else { concurrency }
+    let http_results = if valid_reqs.is_empty() {
+        []
+    } else {
+        http.Client.execute_all(valid_reqs, eff_conc)
+    }
+
+    let url = "${gemini_decision_tool_core.BASE_URL}/decisions"
+    let has_rules = rules_val.is_object() && rules_val.len() > 0u64
+    let out: Vec<BatchItemResult> = []
+    let j: u64 = 0u64
+    while j < n {
+        if pre_errors[j] is .Some(err) {
+            out.push(BatchItemResult {
+                id: items[j].item_id.clone(),
+                verdict: "error",
+                error: .Some(err.clone()),
+                checks: [],
+                answers_json: "{}",
+                usage_json: "{}",
+            })
+        } else {
+            let ridx = req_index_for_item[j].to_u64()
+            match http_results[ridx] {
+                .Err(he) => {
+                    out.push(BatchItemResult {
+                        id: items[j].item_id.clone(),
+                        verdict: "error",
+                        error: .Some("Request to ${url} failed: ${he}"),
+                        checks: [],
+                        answers_json: "{}",
+                        usage_json: "{}",
+                    })
+                }
+                .Ok(resp) => {
+                    let parsed: Result<std.json.Value, str> = try {
+                        Result.Ok(parse_decision_response(resp, url)?)
+                    } catch {
+                        ApiError { message } => Result.Err(message)
+                    }
+                    match parsed {
+                        .Err(msg) => {
+                            out.push(BatchItemResult {
+                                id: items[j].item_id.clone(),
+                                verdict: "error",
+                                error: .Some(msg),
+                                checks: [],
+                                answers_json: "{}",
+                                usage_json: "{}",
+                            })
+                        }
+                        .Ok(doc) => {
+                            let ans_s = match doc.get_view("answers") {
+                                .Some(av) => av.encode(),
+                                .None => "{}",
+                            }
+                            let use_s = match doc.get_view("usage") {
+                                .Some(uv) => uv.encode(),
+                                .None => "{}",
+                            }
+                            if has_rules {
+                                let (v, chks) = gemini_decision_tool_core.evaluate_policy_gates(doc, rules_val)
+                                out.push(BatchItemResult {
+                                    id: items[j].item_id.clone(),
+                                    verdict: v.as_str(),
+                                    error: .None,
+                                    checks: chks,
+                                    answers_json: ans_s,
+                                    usage_json: use_s,
+                                })
+                            } else {
+                                out.push(BatchItemResult {
+                                    id: items[j].item_id.clone(),
+                                    verdict: "pass",
+                                    error: .None,
+                                    checks: [],
+                                    answers_json: ans_s,
+                                    usage_json: use_s,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    out
+}

@@ -1,0 +1,80 @@
+/// CLI entrypoint for gemini-music-tool (native Blood 0.0.25 binary + stdio MCP server).
+namespace gemini_music_tool_cli
+
+priv fn strip_global_prefix(args: [str]) -> (u64, u64) {
+    let i: u64 = 0u64
+    let verbosity: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-v" || a == "--verbose" {
+            verbosity = verbosity + 1u64
+            i = i + 1u64
+        } else if a == "-vv" {
+            verbosity = verbosity + 2u64
+            i = i + 1u64
+        } else if a == "-vvv" {
+            verbosity = verbosity + 3u64
+            i = i + 1u64
+        } else if a == "--telemetry" {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    (i, verbosity)
+}
+
+pub fn dispatch_cli(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let (start, _verbosity) = strip_global_prefix(args)
+    if start >= args.len() {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    let cmd = args[start]
+    let rest = args[(start + 1u64)..args.len()]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return CmdOutcome { stdout: gemini_music_tool_core.version_line() }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CmdOutcome { stdout: root_help_text() }
+    }
+    if cmd == "guide" {
+        return CmdOutcome { stdout: guide_text() }
+    }
+    if cmd == "music" { return cmd_music(rest)? }
+    if cmd == "interactions" { return cmd_interactions(rest)? }
+    if cmd == "files" { return cmd_files(rest)? }
+    if cmd == "pricing" { return cmd_pricing(rest)? }
+    if cmd == "completion" { return cmd_completion(rest)? }
+    if cmd == "mcp" {
+        serve_mcp()?
+        return CmdOutcome {}
+    }
+    fail CliError { message: "Unknown command '${cmd}' (run 'gemini-music-tool --help' or 'gemini-music-tool guide')" }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let raw = std.os.args()
+        let wants_json = has_json_flag(raw)
+        try {
+            let res = dispatch_cli(raw)?
+            if !res.stdout.is_empty() {
+                std.sys.Stdio.write_out("${res.stdout}\n") ?? ()
+            }
+            if !res.stderr.is_empty() {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            0u8
+        } catch {
+            CliError { message } => {
+                if wants_json {
+                    let err_json = "{\"ok\":false,\"error\":${gemini_core.json_quote(message)}}\n"
+                    std.sys.Stdio.write_out(err_json) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("error: ${message}")
+                }
+                1u8
+            }
+        }
+    }
+}

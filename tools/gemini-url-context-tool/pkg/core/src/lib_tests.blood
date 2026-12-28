@@ -1,0 +1,147 @@
+namespace gemini_url_context_tool_core
+
+test "validate_prompt strips whitespace and rejects empty" {
+    assert validate_prompt(.Some("  hello  "))? == "hello"
+    assert validate_prompt(.Some("test prompt"))? == "test prompt"
+
+    let empty_err = try {
+        let _ = validate_prompt(.Some(""))?
+        ""
+    } catch {
+        UrlContextError { message } => message
+    }
+    assert empty_err.contains("Prompt cannot be empty")
+
+    let ws_err = try {
+        let _ = validate_prompt(.Some("   "))?
+        ""
+    } catch {
+        UrlContextError { message } => message
+    }
+    assert ws_err.contains("Prompt cannot be empty")
+
+    let none_err = try {
+        let _ = validate_prompt(.None)?
+        ""
+    } catch {
+        UrlContextError { message } => message
+    }
+    assert none_err.contains("Prompt cannot be empty")
+}
+
+test "validate_model accepts valid names and rejects unsafe input" {
+    assert validate_model("gemini-2.5-flash")? == "gemini-2.5-flash"
+    assert validate_model(" gemini-2.5-pro ")? == "gemini-2.5-pro"
+
+    let bad = try {
+        let _ = validate_model("bad/model")?
+        ""
+    } catch {
+        UrlContextError { message } => message
+    }
+    assert bad.contains("Invalid model name")
+}
+
+test "build_generate_content_payload toggles google_search" {
+    let both = build_generate_content_payload("Summarize https://example.com", true)?
+    let parsed_both = std.json.Value.parse(both)?
+    let tools_both = parsed_both.get_view("tools") ?? std.json.Value.Null
+    assert tools_both.is_array()
+    assert tools_both.len() == 2u64
+    assert both.contains("\"url_context\":{}")
+    assert both.contains("\"google_search\":{}")
+
+    let only_url = build_generate_content_payload("Summarize https://example.com", false)?
+    let parsed_only = std.json.Value.parse(only_url)?
+    let tools_only = parsed_only.get_view("tools") ?? std.json.Value.Null
+    assert tools_only.is_array()
+    assert tools_only.len() == 1u64
+    assert only_url.contains("\"url_context\":{}")
+    assert !only_url.contains("google_search")
+}
+
+test "extract_query_result parses text urlContextMetadata and groundingMetadata" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Hello "},{"text":"World"}]},"urlContextMetadata":{"urlMetadata":[{"retrievedUrl":"https://example.com","urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"}]},"groundingMetadata":{"webSearchQueries":["example domain"],"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example Domain"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":11,"text":"Hello World"},"groundingChunkIndices":[0]}]}}]}"#
+    let v = std.json.Value.parse(raw)?
+
+    let r_basic = extract_query_result(v, ExtractOptions { verbose: false, enable_search: true })
+    assert r_basic.response_text == "Hello World"
+    assert r_basic.url_context_metadata.len() == 1u64
+    assert r_basic.url_context_metadata[0u64].retrieved_url == "https://example.com"
+    assert r_basic.url_context_metadata[0u64].url_retrieval_status == "URL_RETRIEVAL_STATUS_SUCCESS"
+    assert r_basic.grounding_metadata is .None
+
+    let r_verbose = extract_query_result(v, ExtractOptions { verbose: true, enable_search: true })
+    assert r_verbose.grounding_metadata is .Some(_)
+    if r_verbose.grounding_metadata is .Some(gm) {
+        assert gm.web_search_queries.len() == 1u64
+        assert gm.web_search_queries[0u64] == "example domain"
+        assert gm.grounding_chunks.len() == 1u64
+        assert gm.grounding_chunks[0u64].uri == .Some("https://example.com")
+        assert gm.grounding_chunks[0u64].title == .Some("Example Domain")
+        assert gm.grounding_supports.len() == 1u64
+        assert gm.grounding_supports[0u64].segment.start_index == .Some(0u64)
+        assert gm.grounding_supports[0u64].segment.end_index == .Some(11u64)
+        assert gm.grounding_supports[0u64].segment.text == "Hello World"
+        assert gm.grounding_supports[0u64].grounding_chunk_indices.len() == 1u64
+        assert gm.grounding_supports[0u64].grounding_chunk_indices[0u64] == 0u64
+    }
+
+    let r_nosearch = extract_query_result(v, ExtractOptions { verbose: true, enable_search: false })
+    assert r_nosearch.grounding_metadata is .None
+}
+
+test "extract_query_result supports snake_case metadata fallback" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"text":"OK"}]},"url_context_metadata":{"url_metadata":[{"retrieved_url":"https://a.test","url_retrieval_status":"URL_RETRIEVAL_STATUS_UNSAFE"}]},"grounding_metadata":{"web_search_queries":["q1"],"grounding_chunks":[{"uri":"https://b.test","title":"B"}],"grounding_supports":[{"segment":{"start_index":0,"end_index":2,"text":"OK"},"grounding_chunk_indices":[0]}]}}]}"#
+    let v = std.json.Value.parse(raw)?
+    let res = extract_query_result(v, ExtractOptions { verbose: true, enable_search: true })
+    assert res.url_context_metadata.len() == 1u64
+    assert res.url_context_metadata[0u64].retrieved_url == "https://a.test"
+    assert res.url_context_metadata[0u64].url_retrieval_status == "URL_RETRIEVAL_STATUS_UNSAFE"
+    assert res.grounding_metadata is .Some(_)
+    if res.grounding_metadata is .Some(gm) {
+        assert gm.grounding_chunks[0u64].uri == .Some("https://b.test")
+        assert gm.grounding_supports[0u64].segment.end_index == .Some(2u64)
+    }
+}
+
+test "format_output matches Python CLI JSON and text formats" {
+    let r_text = QueryResult { response_text: "Hello World" }
+    assert format_output(r_text, FormatOptions { text_only: true }) == "Hello World"
+
+    let basic_json = format_output(QueryResult { response_text: "Test response" }, FormatOptions {})
+    let parsed_basic = std.json.Value.parse(basic_json)?
+    assert (parsed_basic.get_view("response_text") ?? std.json.Value.Null).as_str() == .Some("Test response")
+    assert parsed_basic.get_view("url_context_metadata") is .None
+    assert parsed_basic.get_view("grounding_metadata") is .None
+
+    let with_url = QueryResult {
+        response_text: "Test",
+        url_context_metadata: [
+            UrlMetadata {
+                retrieved_url: "https://example.com",
+                url_retrieval_status: "URL_RETRIEVAL_STATUS_SUCCESS",
+            },
+        ],
+    }
+    let url_json = format_output(with_url, FormatOptions {})
+    let parsed_url = std.json.Value.parse(url_json)?
+    let ucm = parsed_url.get_view("url_context_metadata") ?? std.json.Value.Null
+    assert ucm.is_array()
+    assert ucm.len() == 1u64
+
+    let with_gm = QueryResult {
+        response_text: "Test",
+        grounding_metadata: .Some(GroundingMetadata {
+            web_search_queries: ["test query"],
+            grounding_chunks: [GroundingChunk { uri: .Some("https://example.com"), title: .Some("Example") }],
+        }),
+    }
+    let gm_on = format_output(with_gm, FormatOptions { verbose: true, search_enabled: true })
+    let parsed_on = std.json.Value.parse(gm_on)?
+    assert parsed_on.get_view("grounding_metadata") is .Some(_)
+
+    let gm_off = format_output(with_gm, FormatOptions { verbose: true, search_enabled: false })
+    let parsed_off = std.json.Value.parse(gm_off)?
+    assert parsed_off.get_view("grounding_metadata") is .None
+}

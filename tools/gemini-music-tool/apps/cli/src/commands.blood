@@ -1,0 +1,871 @@
+/// CLI commands for gemini-music-tool: music, interactions, files, pricing, completion, guide.
+namespace gemini_music_tool_cli
+
+pub struct CliError {
+    pub message: str
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub struct GenerationResult {
+    pub id: str
+    pub status: str
+    pub model: str
+    pub output_path: str
+    pub audio_bytes: u64
+    pub prompt_path: str
+    pub lyrics_path: Option<str>
+    pub lyrics: str
+    pub previous_interaction_id: Option<str>
+    pub raw_json: str
+}
+
+pub fn music_http_config() -> gemini_client.GeminiConfig {
+    gemini_client.GeminiConfig {
+        api_version: .V1Beta,
+        timeout_ms: 300_000u64,
+        max_retries: 0u64,
+        max_response_bytes: 134_217_728u64,
+    }
+}
+
+pub fn read_http_config() -> gemini_client.GeminiConfig {
+    gemini_client.GeminiConfig {
+        api_version: .V1Beta,
+        timeout_ms: 120_000u64,
+        max_retries: 2u64,
+        max_response_bytes: 134_217_728u64,
+    }
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return "${home}${path[1u64..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value" }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { CliError } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(file_path)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail CliError { message: "Failed to create output directory: ${dir}" }
+            }
+        }
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail CliError { message: "File not found: ${path}" }
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to read file: ${path}" }
+        std.Malformed { .. } => fail CliError { message: "File is not valid UTF-8: ${path}" }
+    }
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    ensure_parent_dir(path)?
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b)) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to write file: ${path}" }
+    }
+}
+
+priv fn write_bytes_file(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    ensure_parent_dir(path)?
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to write file: ${path}" }
+    }
+}
+
+pub fn resolve_key(override_key: Option<str>) -> str needs { std.sys.Env } fails { CliError } {
+    gemini_client.resolve_api_key(override_key, false) catch {
+        e => fail CliError { message: e.message }
+    }
+}
+
+pub fn build_image_parts(paths: [str]) -> Vec<gemini_music_tool_core.InputPart> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let parts: Vec<gemini_music_tool_core.InputPart> = []
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let p = expand_home(paths[i])
+        let mime = gemini_music_tool_core.image_mime_for_path(p) catch {
+            e => fail CliError { message: e.message }
+        }
+        let raw = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Image file not found or unreadable: ${p}" }
+        }
+        let b64 = gemini_core.encode_base64(raw)
+        parts.push(.Image { data: b64, mime_type: mime })
+        i = i + 1u64
+    }
+    parts
+}
+
+pub fn build_audio_parts(
+    api_key: str,
+    paths: [str],
+    dry_run: bool,
+) -> Vec<gemini_music_tool_core.InputPart> needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let parts: Vec<gemini_music_tool_core.InputPart> = []
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let p = expand_home(paths[i])
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            fail CliError { message: "Audio file not found: ${p}" }
+        }
+        let mime = gemini_music_tool_core.audio_mime_for_path(p) catch {
+            e => fail CliError { message: e.message }
+        }
+        if dry_run {
+            let name = gemini_core.file_basename(p)
+            parts.push(.AudioUri { uri: "https://generativelanguage.googleapis.com/v1beta/files/${name}", mime_type: mime })
+        } else {
+            let uploaded = gemini_client.upload_file(music_http_config(), api_key, p, mime) catch {
+                e => fail CliError { message: e.message }
+            }
+            parts.push(.AudioUri { uri: uploaded.uri, mime_type: uploaded.mime_type })
+        }
+        i = i + 1u64
+    }
+    parts
+}
+
+pub struct GenerationSpec {
+    pub payload_json: str
+    pub final_prompt: str
+    pub out_path: str
+    pub api_key: str
+    pub previous_interaction_id: Option<str> = .None
+}
+
+pub fn execute_generation(spec: GenerationSpec) -> GenerationResult needs { http.Client, std.sys.Fs } fails { CliError } {
+    let prompt_path = gemini_music_tool_core.sidecar_path(spec.out_path, ".prompt.txt")
+    write_text_file(prompt_path, "${spec.final_prompt}\n")?
+
+    let response = gemini_client.create_interaction(music_http_config(), spec.api_key, spec.payload_json) catch {
+        e => fail CliError { message: e.message }
+    }
+    let audio_bytes = gemini_music_tool_core.extract_audio_bytes(response) catch {
+        e => fail CliError { message: e.message }
+    }
+    write_bytes_file(spec.out_path, audio_bytes)?
+
+    let lyrics = gemini_music_tool_core.extract_lyrics(response)
+    let lyrics_path: Option<str> = if !lyrics.is_empty() {
+        let lp = gemini_music_tool_core.sidecar_path(spec.out_path, ".lyrics.txt")
+        write_text_file(lp, "${lyrics}\n")?
+        .Some(lp)
+    } else {
+        .None
+    }
+
+    GenerationResult {
+        id: gemini_music_tool_core.interaction_field_str(response, "id"),
+        status: gemini_music_tool_core.interaction_field_str(response, "status"),
+        model: gemini_music_tool_core.interaction_field_str(response, "model"),
+        output_path: spec.out_path.clone(),
+        audio_bytes: audio_bytes.len(),
+        prompt_path: prompt_path,
+        lyrics_path: lyrics_path,
+        lyrics: lyrics,
+        previous_interaction_id: spec.previous_interaction_id.clone(),
+        raw_json: std.json.encode(response),
+    }
+}
+
+priv fn format_generation_stdout(res: GenerationResult, json_output: bool) -> str {
+    let lines: Vec<str> = []
+    let base_summary = "id=${res.id} status=${res.status} model=${res.model}"
+    let summary = match res.previous_interaction_id {
+        .Some(prev) => if prev.is_empty() { base_summary } else { "${base_summary} previous_interaction_id=${prev}" },
+        .None => base_summary,
+    }
+    lines.push(summary)
+    if !res.lyrics.is_empty() {
+        lines.push("lyrics:\n${res.lyrics}")
+        if res.lyrics_path is .Some(lp) {
+            lines.push("lyrics saved to ${lp}")
+        }
+    }
+    lines.push("prompt saved to ${res.prompt_path}")
+    lines.push("audio saved to ${res.output_path} (${res.audio_bytes} bytes)")
+    if json_output {
+        lines.push(gemini_core.dump_json_pretty(res.raw_json))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv struct MusicFlags {
+    positionals: Vec<str> = []
+    lyrics: Option<str> = .None
+    audio: Vec<str> = []
+    image: Vec<str> = []
+    out: Option<str> = .None
+    audio_format: gemini_music_tool_core.AudioFormat = .Wav
+    model: gemini_music_tool_core.Model = .Lyria4
+    previous_interaction_id: Option<str> = .None
+    api_key: Option<str> = .None
+    json_output: bool = false
+    dry_run: bool = false
+    show_help: bool = false
+}
+
+priv fn apply_music_flag(
+    mut f: MusicFlags,
+    args: [str],
+    mut i: u64,
+    flag: str,
+    iv: Option<str>,
+) -> bool fails { CliError } {
+    if flag == "--lyrics" || flag == "-l" {
+        f.lyrics = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--audio" || flag == "-a" {
+        f.audio.push(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--image" || flag == "-i" {
+        f.image.push(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--out" || flag == "-o" {
+        f.out = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--format" || flag == "-f" {
+        let v = take_val(args, mut i, flag, iv)?
+        f.audio_format = gemini_music_tool_core.AudioFormat.parse(v) catch { e => fail CliError { message: e.message } }
+        return true
+    }
+    if flag == "--model" || flag == "-m" {
+        let v = take_val(args, mut i, flag, iv)?
+        f.model = gemini_music_tool_core.Model.parse(v) catch { e => fail CliError { message: e.message } }
+        return true
+    }
+    if flag == "--previous-interaction-id" || flag == "--from" {
+        f.previous_interaction_id = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--api-key" {
+        f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    false
+}
+
+priv fn parse_music_flags(args: [str]) -> MusicFlags fails { CliError } {
+    let f = MusicFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { f.show_help = true; i = i + 1u64; continue }
+        if raw == "--json" { f.json_output = true; i = i + 1u64; continue }
+        if raw == "--dry-run" { f.dry_run = true; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if !apply_music_flag(mut f, args, mut i, flag, iv)? {
+            if raw.starts_with("-") && raw != "-" {
+                fail CliError { message: "Unknown option: ${raw}" }
+            }
+            f.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub fn assemble_prompt_and_parts(
+    prompt: str,
+    lyrics: Option<str>,
+    audio_paths: [str],
+    image_paths: [str],
+    api_key: str,
+    dry_run: bool,
+) -> (str, Vec<gemini_music_tool_core.InputPart>) needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let final_prompt = gemini_music_tool_core.combine_prompt(prompt, lyrics)
+    let parts: Vec<gemini_music_tool_core.InputPart> = [.Text { text: final_prompt.clone() }]
+    let a_parts = build_audio_parts(api_key, audio_paths, dry_run)?
+    let ai: u64 = 0u64
+    while ai < a_parts.len() {
+        parts.push(a_parts[ai].clone())
+        ai = ai + 1u64
+    }
+    let i_parts = build_image_parts(image_paths)?
+    let ii: u64 = 0u64
+    while ii < i_parts.len() {
+        parts.push(i_parts[ii].clone())
+        ii = ii + 1u64
+    }
+    (final_prompt, parts)
+}
+
+priv fn load_optional_lyrics(path_opt: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if path_opt is .Some(p) {
+        if !p.is_empty() {
+            return .Some(read_text_file(expand_home(p))?)
+        }
+    }
+    .None
+}
+
+pub fn cmd_music(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: music_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "generate" { return cmd_music_generate(rest)? }
+    if sub == "edit" { return cmd_music_edit(rest)? }
+    if sub == "clip" { return cmd_music_clip(rest)? }
+    fail CliError { message: "Unknown music subcommand '${sub}' (expected: generate, edit, clip)" }
+}
+
+priv fn cmd_music_generate(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let f = parse_music_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: music_generate_help_text() } }
+    if f.positionals.is_empty() {
+        fail CliError { message: "Missing required argument: PROMPT" }
+    }
+    let prompt = f.positionals[0u64].clone()
+    let prev = f.previous_interaction_id.clone()
+    if gemini_music_tool_core.validate_generation_options(
+        f.model,
+        f.audio_format,
+        f.image.len(),
+        f.audio.len(),
+        prev,
+    ) is .Some(err) {
+        fail CliError { message: err }
+    }
+    let key = if f.dry_run { "" } else { resolve_key(f.api_key)? }
+    let lyrics_text = load_optional_lyrics(f.lyrics)?
+    let (final_prompt, parts) = assemble_prompt_and_parts(prompt, lyrics_text, f.audio, f.image, key, f.dry_run)?
+    let payload = gemini_music_tool_core.build_interaction_payload(f.model, parts, .Some(f.audio_format), prev)
+    if f.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(f.out, f.audio_format, "output"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: final_prompt,
+        out_path: target,
+        api_key: key,
+        previous_interaction_id: prev,
+    })?
+    CmdOutcome { stdout: format_generation_stdout(res, f.json_output) }
+}
+
+priv fn cmd_music_edit(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let f = parse_music_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: music_edit_help_text() } }
+    if f.positionals.len() < 2u64 {
+        fail CliError { message: "Missing required arguments: INTERACTION_ID PROMPT" }
+    }
+    let interaction_id = f.positionals[0u64].clone()
+    let prompt = f.positionals[1u64].clone()
+    let key = if f.dry_run { "" } else { resolve_key(f.api_key)? }
+    let lyrics_text = load_optional_lyrics(f.lyrics)?
+    let empty_imgs: Vec<str> = []
+    let (final_prompt, parts) = assemble_prompt_and_parts(prompt, lyrics_text, f.audio, empty_imgs, key, f.dry_run)?
+    let payload = gemini_music_tool_core.build_interaction_payload(
+        .Lyria4,
+        parts,
+        .Some(f.audio_format),
+        .Some(interaction_id.clone()),
+    )
+    if f.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(f.out, f.audio_format, "edited"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: final_prompt,
+        out_path: target,
+        api_key: key,
+        previous_interaction_id: .Some(interaction_id),
+    })?
+    CmdOutcome { stdout: format_generation_stdout(res, f.json_output) }
+}
+
+priv fn cmd_music_clip(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let f = parse_music_flags(args)?
+    if f.show_help { return CmdOutcome { stdout: music_clip_help_text() } }
+    if f.positionals.is_empty() {
+        fail CliError { message: "Missing required argument: PROMPT" }
+    }
+    if f.image.len() > gemini_music_tool_core.MAX_INPUT_IMAGES {
+        fail CliError { message: "at most ${gemini_music_tool_core.MAX_INPUT_IMAGES} images per prompt" }
+    }
+    let prompt = f.positionals[0u64].clone()
+    let key = if f.dry_run { "" } else { resolve_key(f.api_key)? }
+    let parts = build_image_parts(f.image)?
+    parts.push(.Text { text: prompt.clone() })
+    let payload = gemini_music_tool_core.build_interaction_payload(.Clip, parts, .None, .None)
+    if f.dry_run {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(payload) }
+    }
+    let target = expand_home(gemini_music_tool_core.resolve_output_path(f.out, .Mp3, "clip"))
+    let res = execute_generation(GenerationSpec {
+        payload_json: payload,
+        final_prompt: prompt,
+        out_path: target,
+        api_key: key,
+    })?
+    CmdOutcome { stdout: format_generation_stdout(res, f.json_output) }
+}
+
+pub fn cmd_interactions(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: interactions_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub != "get" {
+        fail CliError { message: "Unknown interactions subcommand '${sub}' (expected: get)" }
+    }
+    let f = parse_music_flags(rest)?
+    if f.show_help { return CmdOutcome { stdout: interactions_get_help_text() } }
+    if f.positionals.is_empty() {
+        fail CliError { message: "Missing required argument: INTERACTION_ID" }
+    }
+    let interaction_id = f.positionals[0u64].clone()
+    let key = resolve_key(f.api_key)?
+    let response = gemini_client.get_interaction(read_http_config(), key, interaction_id) catch {
+        e => fail CliError { message: e.message }
+    }
+    let lines: Vec<str> = [gemini_music_tool_core.interaction_summary(response)]
+    if f.out is .Some(out_p) {
+        let target = expand_home(out_p)
+        let bytes = gemini_music_tool_core.extract_audio_bytes(response) catch {
+            e => fail CliError { message: e.message }
+        }
+        write_bytes_file(target, bytes)?
+        lines.push("audio saved to ${target}")
+    }
+    if f.json_output {
+        lines.push(gemini_core.dump_json_pretty(std.json.encode(response)))
+    }
+    CmdOutcome { stdout: std.text.join(lines, "\n") }
+}
+
+pub fn cmd_files(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: files_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "upload" { return cmd_files_upload(rest)? }
+    if sub == "get" { return cmd_files_get(rest)? }
+    if sub == "list" { return cmd_files_list(rest)? }
+    if sub == "delete" { return cmd_files_delete(rest)? }
+    fail CliError { message: "Unknown files subcommand '${sub}' (expected: upload, get, list, delete)" }
+}
+
+priv fn parse_files_args(args: [str]) -> (Vec<str>, Option<str>, u64, bool, bool) fails { CliError } {
+    let pos: Vec<str> = []
+    let api_key: Option<str> = .None
+    let page_size: u64 = 20u64
+    let json_output = false
+    let show_help = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { show_help = true; i = i + 1u64; continue }
+        if raw == "--json" { json_output = true; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if flag == "--api-key" {
+            api_key = .Some(take_val(args, mut i, flag, iv)?)
+        } else if flag == "--page-size" {
+            let v = take_val(args, mut i, flag, iv)?
+            page_size = std.num.parse_u64(v) catch { _ => fail CliError { message: "Invalid --page-size '${v}'" } }
+        } else if raw.starts_with("-") {
+            fail CliError { message: "Unknown option: ${raw}" }
+        } else {
+            pos.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    (pos, api_key, page_size, json_output, show_help)
+}
+
+priv fn format_uploaded_file(f: gemini_client.UploadedFile, json_output: bool) -> str {
+    if json_output {
+        let compact = "{\"name\":${gemini_core.json_quote(f.name)},\"uri\":${gemini_core.json_quote(f.uri)},\"mime_type\":${gemini_core.json_quote(f.mime_type)},\"state\":${gemini_core.json_quote(f.state)}}"
+        return gemini_core.dump_json_pretty(compact)
+    }
+    "name=${f.name} uri=${f.uri} mime_type=${f.mime_type} state=${f.state}"
+}
+
+priv fn cmd_files_upload(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let (pos, api_key, _, json_output, show_help) = parse_files_args(args)?
+    if show_help { return CmdOutcome { stdout: files_help_text() } }
+    if pos.is_empty() { fail CliError { message: "Missing required argument: AUDIO_PATH" } }
+    let path = expand_home(pos[0u64])
+    let mime = gemini_music_tool_core.audio_mime_for_path(path) catch { e => fail CliError { message: e.message } }
+    let key = resolve_key(api_key)?
+    let uploaded = gemini_client.upload_file(music_http_config(), key, path, mime) catch {
+        e => fail CliError { message: e.message }
+    }
+    CmdOutcome { stdout: format_uploaded_file(uploaded, json_output) }
+}
+
+priv fn cmd_files_get(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let (pos, api_key, _, json_output, show_help) = parse_files_args(args)?
+    if show_help { return CmdOutcome { stdout: files_help_text() } }
+    if pos.is_empty() { fail CliError { message: "Missing required argument: FILE_NAME" } }
+    let key = resolve_key(api_key)?
+    let info = gemini_client.get_file(read_http_config(), key, pos[0u64]) catch {
+        e => fail CliError { message: e.message }
+    }
+    CmdOutcome { stdout: format_uploaded_file(info, json_output) }
+}
+
+priv fn cmd_files_list(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let (_, api_key, page_size, json_output, show_help) = parse_files_args(args)?
+    if show_help { return CmdOutcome { stdout: files_help_text() } }
+    let key = resolve_key(api_key)?
+    let resp = gemini_client.get_json(read_http_config(), key, "/files?pageSize=${page_size}") catch {
+        e => fail CliError { message: e.message }
+    }
+    if json_output {
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(std.json.encode(resp)) }
+    }
+    let lines: Vec<str> = []
+    if resp.get_view("files") is .Some(files) {
+        if files.is_array() {
+            let i: u64 = 0u64
+            while i < files.len() {
+                if files.at_view(i) is .Some(f) {
+                    let name = gemini_music_tool_core.interaction_field_str(f, "name")
+                    let mime = gemini_music_tool_core.interaction_field_str(f, "mimeType")
+                    let state = gemini_music_tool_core.interaction_field_str(f, "state")
+                    lines.push("${name}  ${mime}  ${state}")
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if lines.is_empty() {
+        return CmdOutcome { stdout: "(no files)" }
+    }
+    CmdOutcome { stdout: std.text.join(lines, "\n") }
+}
+
+priv fn cmd_files_delete(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let (pos, api_key, _, json_output, show_help) = parse_files_args(args)?
+    if show_help { return CmdOutcome { stdout: files_help_text() } }
+    if pos.is_empty() { fail CliError { message: "Missing required argument: FILE_NAME" } }
+    let key = resolve_key(api_key)?
+    gemini_client.delete_file(read_http_config(), key, pos[0u64]) catch {
+        e => fail CliError { message: e.message }
+    }
+    if json_output {
+        let compact = "{\"ok\":true,\"deleted\":${gemini_core.json_quote(pos[0u64])}}"
+        return CmdOutcome { stdout: gemini_core.dump_json_pretty(compact) }
+    }
+    CmdOutcome { stdout: "deleted ${pos[0u64]}" }
+}
+
+pub fn cmd_pricing(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: pricing_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub == "cost" { return cmd_pricing_cost(rest)? }
+    if sub == "rates" { return cmd_pricing_rates(rest)? }
+    fail CliError { message: "Unknown pricing subcommand '${sub}' (expected: cost, rates)" }
+}
+
+priv fn cmd_pricing_cost(args: [str]) -> CmdOutcome fails { CliError } {
+    let model: gemini_music_tool_core.Model = .Lyria4
+    let count: u64 = 1u64
+    let json_output = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { return CmdOutcome { stdout: pricing_cost_help_text() } }
+        if raw == "--json" { json_output = true; i = i + 1u64; continue }
+        let (flag, iv) = split_eq(raw)
+        if flag == "--model" || flag == "-m" {
+            let v = take_val(args, mut i, flag, iv)?
+            model = gemini_music_tool_core.Model.parse(v) catch { e => fail CliError { message: e.message } }
+        } else if flag == "--count" || flag == "-c" {
+            let v = take_val(args, mut i, flag, iv)?
+            let parsed = std.num.parse_u64(v) catch { _ => fail CliError { message: "Invalid --count '${v}' (must be >= 1)" } }
+            if parsed < 1u64 { fail CliError { message: "--count must be >= 1" } }
+            count = parsed
+        } else {
+            fail CliError { message: "Unknown option: ${raw}" }
+        }
+        i = i + 1u64
+    }
+    let out = if json_output {
+        gemini_music_tool_core.format_cost_json(model, count)
+    } else {
+        gemini_music_tool_core.format_cost_line(model, count)
+    }
+    CmdOutcome { stdout: out }
+}
+
+priv fn cmd_pricing_rates(args: [str]) -> CmdOutcome fails { CliError } {
+    let i: u64 = 0u64
+    let json_output = false
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "--help" || raw == "-h" { return CmdOutcome { stdout: pricing_rates_help_text() } }
+        if raw == "--json" { json_output = true }
+        else { fail CliError { message: "Unknown option: ${raw}" } }
+        i = i + 1u64
+    }
+    let out = if json_output {
+        gemini_music_tool_core.format_rates_json()
+    } else {
+        gemini_music_tool_core.format_rates_table()
+    }
+    CmdOutcome { stdout: out }
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    if sub != "generate" {
+        fail CliError { message: "Unknown completion subcommand '${sub}' (expected: generate)" }
+    }
+    if rest.is_empty() || rest[0u64] == "--help" || rest[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    let script = gemini_music_tool_core.completion_script(rest[0u64]) catch {
+        e => fail CliError { message: e.message }
+    }
+    CmdOutcome { stdout: script }
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-music-tool — Native Blood CLI & MCP server for Gemini Lyria Music Generation
+
+Usage:
+  gemini-music-tool [-v|-vv|-vvv] <command> [options]
+
+Commands:
+  music           Generate or edit music with Lyria 4 (default), Lyria 3.5, or 3-clip
+  interactions    Inspect Interactions API interactions and re-save audio
+  files           Upload, inspect, list, or delete Gemini Files API audio references
+  pricing         Estimate Lyria costs offline (cost, rates)
+  completion      Generate shell completion scripts (bash, zsh, fish, powershell, pwsh)
+  guide           Print 1-screen agent cheat sheet
+  mcp             Run native stdio MCP server with warm HTTP/TLS pool
+
+Examples:
+  gemini-music-tool music generate "A 2-min 1970s warm soul groove at 86 BPM. End with 20s fade-out." --out soul.wav
+  gemini-music-tool music edit i_abc123 "Between 0:40 and 1:00, swap strings for tenor sax." --out soul_sax.wav
+  gemini-music-tool interactions get i_abc123 --out song.wav
+  gemini-music-tool pricing cost --model lyria-4 --count 4
+"""
+}
+
+pub fn music_help_text() -> str {
+    """
+Generate music with Lyria 4 (default) or legacy Lyria 3.5 / 3-clip models.
+
+Usage:
+  gemini-music-tool music <subcommand> [options]
+
+Subcommands:
+  generate   Generate a full-length song (default: lyria-4, 48 kHz lossless WAV)
+  edit       Multi-turn edit or branch on a prior lyria-4 interaction ID
+  clip       Generate a legacy 30-second MP3 clip (lyria-3-clip-preview, $0.04)
+
+Run 'gemini-music-tool music <subcommand> --help' for options and examples.
+"""
+}
+
+pub fn music_generate_help_text() -> str {
+    """
+Usage: gemini-music-tool music generate PROMPT [OPTIONS]
+
+Options:
+  -l, --lyrics FILE              Custom lyrics file ([Verse]/[Chorus]/[Bridge] tags)
+  -a, --audio FILE               Purely instrumental audio reference (lyria-4, repeatable)
+  -i, --image FILE               Image reference (legacy lyria-3.5 / clip only, max 10)
+  -o, --out FILE                 Output audio path (default: output.wav or output.mp3)
+  -f, --format wav|mp3           Output container format (default: wav, 48 kHz PCM)
+  -m, --model MODEL              lyria-4 (default), lyria-3.5, or lyria-3-clip-preview
+  --from, --previous-interaction-id ID   Prior lyria-4 interaction ID for editing/branching
+  --api-key KEY                  Override GEMINI_API_KEY
+  --json                         Also print full raw interaction JSON
+  --dry-run                      Print exact API request payload without calling API
+"""
+}
+
+pub fn music_edit_help_text() -> str {
+    """
+Usage: gemini-music-tool music edit INTERACTION_ID PROMPT [OPTIONS]
+
+Options:
+  -l, --lyrics FILE       Optional replacement lyrics file
+  -a, --audio FILE        Purely instrumental audio reference (repeatable)
+  -o, --out FILE          Output path (default: edited.wav or edited.mp3)
+  -f, --format wav|mp3    Output format (default: wav)
+  --api-key KEY           Override GEMINI_API_KEY
+  --json                  Also print full raw interaction JSON
+  --dry-run               Print exact API request payload without calling API
+"""
+}
+
+pub fn music_clip_help_text() -> str {
+    """
+Usage: gemini-music-tool music clip PROMPT [OPTIONS]
+
+Options:
+  -i, --image FILE    Image(s) inspiring the clip (repeatable, max 10)
+  -o, --out FILE      Output MP3 path (default: clip.mp3)
+  --api-key KEY       Override GEMINI_API_KEY
+  --json              Also print full raw interaction JSON
+  --dry-run           Print exact API request payload without calling API
+"""
+}
+
+pub fn interactions_help_text() -> str {
+    """
+Inspect Interactions API interactions.
+
+Usage:
+  gemini-music-tool interactions get INTERACTION_ID [--out FILE] [--json] [--api-key KEY]
+"""
+}
+
+pub fn interactions_get_help_text() -> str {
+    """
+Usage: gemini-music-tool interactions get INTERACTION_ID [OPTIONS]
+
+Options:
+  -o, --out FILE    Also save the interaction's audio to this path
+  --json            Print the full interaction JSON
+  --api-key KEY     Override GEMINI_API_KEY
+"""
+}
+
+pub fn files_help_text() -> str {
+    """
+Manage Gemini Files API audio references.
+
+Usage:
+  gemini-music-tool files upload AUDIO_PATH [--json] [--api-key KEY]
+  gemini-music-tool files get FILE_NAME [--json] [--api-key KEY]
+  gemini-music-tool files list [--page-size N] [--json] [--api-key KEY]
+  gemini-music-tool files delete FILE_NAME [--json] [--api-key KEY]
+"""
+}
+
+pub fn pricing_help_text() -> str {
+    """
+Estimate Lyria costs (offline, no API call).
+
+Usage:
+  gemini-music-tool pricing cost [--model MODEL] [--count N] [--json]
+  gemini-music-tool pricing rates [--json]
+"""
+}
+
+pub fn pricing_cost_help_text() -> str {
+    """
+Usage: gemini-music-tool pricing cost [OPTIONS]
+
+Options:
+  -m, --model MODEL    lyria-4 (default), lyria-3.5, or lyria-3-clip-preview
+  -c, --count N        Number of requests (default: 1, min: 1)
+  --json               Emit JSON instead of human summary
+"""
+}
+
+pub fn pricing_rates_help_text() -> str {
+    """
+Usage: gemini-music-tool pricing rates [--json]
+"""
+}
+
+pub fn completion_help_text() -> str {
+    """
+Generate shell completion scripts.
+
+Usage:
+  gemini-music-tool completion generate <bash|zsh|fish|powershell|pwsh>
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-music-tool — Agent Cheat Sheet
+=====================================
+Auth     : GEMINI_API_KEY env var (or GOOGLE_API_KEY fallback / --api-key)
+Endpoint : POST/GET https://generativelanguage.googleapis.com/v1beta/interactions
+Models   : lyria-4 (default, $0.10, 48 kHz WAV/MP3, 45s-5m, --audio, multi-turn edit)
+           lyria-3.5 (legacy, $0.08, 44.1 kHz WAV/MP3, --image <= 10)
+           lyria-3-clip-preview (legacy, $0.04, 30s MP3, --image <= 10)
+Sidecars : Every generation writes <stem>.prompt.txt and (if returned) <stem>.lyrics.txt
+Dry-run  : Pass --dry-run to print the exact API JSON payload offline without billing
+Commands : music generate|edit|clip, interactions get, files upload|get|list|delete,
+           pricing cost|rates, completion generate, guide, mcp
+Exit     : 0 = ok, 1 = validation/API/usage error (--json emits {"ok":false,"error":"..."})
+MCP      : Run 'gemini-music-tool mcp' for warm-TLS stdio tools (music_generate,
+           music_edit, music_clip, interactions_get, files_*, pricing_cost, pricing_rates)
+"""
+}

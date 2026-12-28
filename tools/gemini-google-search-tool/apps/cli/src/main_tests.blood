@@ -1,0 +1,108 @@
+namespace gemini_google_search_tool_cli
+
+test "cli version help guide completion and dry-run" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-google-search-tool, version 0.1.0"
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("google_search_query")
+
+        let zsh = dispatch_cli(["completion", "zsh"])?
+        assert zsh.stdout.contains("#compdef gemini-google-search-tool")
+
+        let dry = dispatch_cli(["query", "Who won euro 2024?", "--dry-run"])?
+        assert dry.stdout.contains("\"google_search\"")
+        assert dry.stdout.contains("Who won euro 2024?")
+
+        let bad_shell: Result<CmdOutcome, CliError> = try {
+            Result.Ok(dispatch_cli(["completion", "tcsh"])?)
+        } catch {
+            e => Result.Err(e)
+        }
+        assert bad_shell.is_err()
+    }
+}
+
+test "cli stubbed query formats json inline citations metadata and markdown" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let reply = """
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {"text": "Spain won Euro 2024, beating England 2-1."}
+        ]
+      },
+      "groundingMetadata": {
+        "webSearchQueries": ["who won euro 2024"],
+        "groundingChunks": [
+          {"web": {"uri": "https://uefa.com/euro2024", "title": "uefa.com"}},
+          {"web": {"uri": "https://wikipedia.org/euro2024", "title": "wikipedia.org"}}
+        ],
+        "groundingSupports": [
+          {
+            "segment": {"startIndex": 0, "endIndex": 19, "text": "Spain won Euro 2024"},
+            "groundingChunkIndices": [0]
+          },
+          {
+            "segment": {"startIndex": 21, "endIndex": 41, "text": "beating England 2-1."},
+            "groundingChunkIndices": [0, 1]
+          }
+        ]
+      }
+    }
+  ]
+}
+"""
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-flash:generateContent", 200u16, reply)
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-pro:generateContent", 200u16, reply)
+
+        let basic = dispatch_cli(["query", "Who won euro 2024?", "--api-key", "test-key"])?
+        assert basic.stdout.contains("\"response_text\": \"Spain won Euro 2024, beating England 2-1.\"")
+        assert basic.stdout.contains("\"title\": \"uefa.com\"")
+        assert !basic.stdout.contains("\"grounding_metadata\"")
+        assert basic.stderr.is_empty()
+
+        let cited_vv = dispatch_cli(["query", "Who won euro 2024?", "--add-citations", "-vv", "--pro", "--api-key", "test-key"])?
+        assert cited_vv.stdout.contains("Spain won Euro 2024[1](https://uefa.com/euro2024)")
+        assert cited_vv.stdout.contains("\"grounding_metadata\"")
+        assert cited_vv.stdout.contains("\"web_search_queries\"")
+        assert cited_vv.stderr.contains("[INFO] Querying with model 'gemini-2.5-pro'")
+        assert cited_vv.stderr.contains("[DEBUG] Citations found: 2")
+
+        let md = dispatch_cli(["query", "Who won euro 2024?", "--text", "--api-key", "test-key"])?
+        assert md.stdout.contains("## Citations")
+        assert md.stdout.contains("1. [uefa.com](https://uefa.com/euro2024)")
+        assert md.stdout.contains("2. [wikipedia.org](https://wikipedia.org/euro2024)")
+    }
+}
+
+test "cli stubbed error propagation and missing prompt" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let no_prompt: Result<CmdOutcome, CliError> = try {
+            Result.Ok(dispatch_cli(["query"])?)
+        } catch {
+            e => Result.Err(e)
+        }
+        assert no_prompt.is_err()
+
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-flash:generateContent", 401u16, "{\"error\":{\"message\":\"API key not valid\"}}")
+        let unauth: Result<CmdOutcome, CliError> = try {
+            Result.Ok(dispatch_cli(["query", "test", "--api-key", "bad-key"])?)
+        } catch {
+            e => Result.Err(e)
+        }
+        assert unauth.is_err()
+    }
+}
+
+test "query flag parsing supports bundled flags separator and explicit models" {
+    let f = parse_query_flags(["-vvst", "--model=gemini-2.5-pro", "--", "-literal prompt"])?
+    assert f.verbose == 2u64
+    assert f.use_stdin
+    assert f.text_output
+    assert f.model == .Some("gemini-2.5-pro")
+    assert f.prompt == .Some("-literal prompt")
+}

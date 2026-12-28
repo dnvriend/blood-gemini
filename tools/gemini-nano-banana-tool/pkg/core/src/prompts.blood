@@ -1,0 +1,483 @@
+/// Prompt enhancement templates, auto-category detection, and promptgen payload/response helpers.
+namespace gemini_nano_banana_tool_core
+
+pub struct PromptTemplate {
+    pub name: str
+    pub description: str
+    pub instructions: str
+    pub keywords: Vec<str>
+}
+
+pub struct PromptgenResult {
+    pub prompt: str
+    pub original: str
+    pub template_used: Option<str>
+    pub category: Option<str>
+    pub style: Option<str>
+    pub tokens_used: u64
+    pub estimated_cost_usd: f64
+}
+
+pub fn all_prompt_templates() -> Vec<PromptTemplate> {
+    [
+        PromptTemplate {
+            name: "photorealistic",
+            description: "Photorealistic scenes with camera, lighting, and lens details",
+            instructions: """
+Transform this into a photorealistic image prompt with:
+- Shot type (close-up, wide angle, aerial, macro, etc.)
+- Subject description with natural action or expression
+- Environment and setting details
+- Lighting description (golden hour, studio strobes, soft window light, etc.)
+- Camera/lens details (85mm portrait lens, f/1.4 shallow DOF, etc.)
+- Key textures and fine details to emphasize
+- Mood and atmosphere
+- Aspect ratio suggestion if relevant
+
+Template: "A photorealistic [shot type] of [subject], [action/expression], set in
+[environment]. Illuminated by [lighting], creating a [mood] atmosphere. Captured with
+[camera/lens], emphasizing [textures and details]."
+""",
+            keywords: ["photo", "photograph", "portrait", "landscape", "macro", "shot", "camera", "realistic", "real", "dslr"],
+        },
+        PromptTemplate {
+            name: "illustration",
+            description: "Stylized illustrations, stickers, and icon designs",
+            instructions: """
+Transform this into a stylized illustration prompt with:
+- Art style (kawaii, flat design, vector, cel-shaded, etc.)
+- Subject with key characteristics
+- Line style (bold outlines, clean lines, sketchy, etc.)
+- Shading style (flat, cel-shaded, gradient, etc.)
+- Color palette (vibrant, pastel, monochrome, etc.)
+- Background specification (white, transparent, contextual)
+- Design purpose (sticker, icon, asset, etc.)
+
+Template: "A [style] [design type] of a [subject], featuring [characteristics].
+[line style] and [shading]. [color palette]. Background must be [background spec]."
+""",
+            keywords: ["sticker", "icon", "illustration", "cartoon", "flat", "vector", "kawaii", "drawing", "sketch"],
+        },
+        PromptTemplate {
+            name: "text-rendering",
+            description: "Text-in-image: logos, infographics, menus (best with Pro model)",
+            instructions: """
+Transform this into a text-in-image prompt with:
+- Image type (logo, infographic, menu, poster, etc.)
+- Exact text to render (use quotes for precise text)
+- Font style description (clean sans-serif, elegant serif, handwritten, etc.)
+- Layout and text placement
+- Design style (modern, minimalist, vintage, etc.)
+- Color scheme and contrast for legibility
+- Supporting visual elements
+Note: For best text rendering, use Nano Banana Pro model.
+
+Template: "Create a [image type] for [brand/concept] with the text '[exact text]'
+in a [font style]. The design should be [style], with a [color scheme].
+[additional layout details]."
+""",
+            keywords: ["logo", "text", "typography", "font", "infographic", "menu", "label", "poster", "sign", "lettering"],
+        },
+        PromptTemplate {
+            name: "product-mockup",
+            description: "Commercial product photography and mockups",
+            instructions: """
+Transform this into a product/commercial photography prompt with:
+- Product description and hero angle
+- Surface and shadow details (reflective, matte, soft shadow)
+- Lifestyle context or environment
+- Lighting setup (studio, natural, dramatic)
+- Brand-safe negative space for text overlay
+- Background (gradient, environment, solid)
+- Professional quality indicators
+
+Template: "Professional product shot of [product] at [angle], on [surface],
+with [lighting]. [background/context]. Clean, commercial quality with
+[negative space description]."
+""",
+            keywords: ["product", "mockup", "commercial", "packaging", "bottle", "device", "brand", "advertisement"],
+        },
+        PromptTemplate {
+            name: "minimalist",
+            description: "Minimalist designs with negative space and clean composition",
+            instructions: """
+Transform this into a minimalist design prompt with:
+- Single or few key subjects
+- Generous negative space (specify percentage or composition rule)
+- Restricted color palette (monochromatic, duo-tone, limited palette)
+- Clean composition (rule of thirds, centered, asymmetric)
+- Simple geometric forms if applicable
+- Breathing room and visual clarity
+- Mood through simplicity
+
+Template: "A minimalist [style] composition of [subject]. [color palette],
+generous negative space, [composition rule]. Clean and simple with
+[mood/atmosphere]."
+""",
+            keywords: ["minimal", "minimalist", "simple", "clean", "negative space"],
+        },
+        PromptTemplate {
+            name: "sequential-art",
+            description: "Comic panels, storyboards, and sequential narratives",
+            instructions: """
+Transform this into a sequential art / comic prompt with:
+- Number of panels and layout (grid, strip, storyboard)
+- Consistent character descriptions across panels
+- Panel-by-panel scene descriptions
+- Speech bubble or caption text (if needed)
+- Art style (comic book, manga, graphic novel, etc.)
+- Color style (full color, limited palette, black and white)
+- Gutter style and panel borders
+
+Template: "A [number]-panel [style] comic strip showing [story overview].
+Panel 1: [scene]. Panel 2: [scene]. Panel 3: [scene].
+Consistent character design throughout. [color and style details]."
+""",
+            keywords: ["comic", "storyboard", "panels", "manga", "strip", "sequence"],
+        },
+        PromptTemplate {
+            name: "search-grounded",
+            description: "Real-time data visualizations using Google Search (requires --search)",
+            instructions: """
+Transform this into a search-grounded prompt that uses real-time data:
+- Specify that the model should use Google Search for current information
+- Define the data type (weather, stock chart, sports score, news, etc.)
+- Describe the visual format (chart, infographic, dashboard, etc.)
+- Specify time frame and location if relevant
+- Include design preferences (modern, clean, colorful, etc.)
+- Request factual accuracy and source attribution
+Note: Requires --search flag when generating.
+
+Template: "Use search to find [current data]. Visualize this as a [visual format]
+for [location/topic]. Style: [design preferences]. Include [specific data points]."
+""",
+            keywords: ["weather", "stock", "chart", "current", "forecast", "news", "real-time", "data", "dashboard"],
+        },
+        PromptTemplate {
+            name: "add-remove",
+            description: "Add or remove elements from an image seamlessly",
+            instructions: """
+Transform this into an image editing instruction for adding/removing elements:
+- Specify exactly what to add or remove
+- Describe how the change should integrate (matching style, lighting, perspective)
+- Preserve surrounding context and quality
+- Ensure seamless blending with the original
+
+Template: "Using the provided image, please [add/remove] [element] [location].
+Ensure the change matches the original [style/lighting/perspective] seamlessly."
+""",
+            keywords: ["add", "remove", "delete", "insert", "erase", "place"],
+        },
+        PromptTemplate {
+            name: "inpainting",
+            description: "Replace specific regions using semantic descriptions",
+            instructions: """
+Transform this into a semantic inpainting instruction:
+- Identify the region to modify by describing it semantically
+- Specify what should replace or fill the region
+- Preserve all non-modified regions exactly
+- Ensure smooth boundary blending
+
+Template: "In the provided image, replace [semantic description of region] with
+[replacement]. Keep all other elements exactly as they are. Blend boundaries naturally."
+""",
+            keywords: ["inpaint", "fill", "replace region", "mask", "patch"],
+        },
+        PromptTemplate {
+            name: "style-transfer",
+            description: "Change artistic style while preserving structure",
+            instructions: """
+Transform this into a style transfer instruction:
+- Describe the target artistic style in detail
+- Specify which elements should be restyled vs preserved
+- Maintain structural composition and subject identity
+- Include specific style references if applicable
+
+Template: "Transform the provided image into [target artistic style].
+Preserve the [composition/subject/layout]. Apply [specific style characteristics]
+while maintaining recognizable content."
+""",
+            keywords: ["style", "artistic", "painterly", "aesthetic", "watercolor", "oil painting"],
+        },
+        PromptTemplate {
+            name: "composition",
+            description: "Combine multiple images into a cohesive scene",
+            instructions: """
+Transform this into a multi-image composition instruction:
+- Describe how multiple source images should combine
+- Specify spatial relationships and scale matching
+- Ensure consistent lighting and perspective across sources
+- Define the final scene context
+
+Template: "Combine the provided images into [scene description].
+Place [image 1 subject] at [position], [image 2 subject] at [position].
+Match lighting and scale. Final style: [style description]."
+""",
+            keywords: ["combine", "merge", "composite", "blend images", "collage"],
+        },
+        PromptTemplate {
+            name: "detail-preservation",
+            description: "High-fidelity element reproduction and placement",
+            instructions: """
+Transform this into a high-fidelity reproduction instruction:
+- Emphasize exact detail preservation (textures, colors, patterns)
+- Specify the context or usage for the reproduced element
+- Request color accuracy and texture matching
+- Maintain fine details and quality
+
+Template: "Using the provided image, reproduce [element] with exact detail preservation.
+Maintain all [textures/colors/patterns]. Place it in [new context] with
+perfect fidelity to the original."
+""",
+            keywords: ["preserve", "fidelity", "reproduce", "exact", "replica"],
+        },
+        PromptTemplate {
+            name: "bring-to-life",
+            description: "Transform or animate elements (sketch to photo, etc.)",
+            instructions: """
+Transform this into a transformation/animation instruction:
+- Describe the transformation direction (sketch to photo, 2D to 3D, etc.)
+- Specify what aspects to transform and what to preserve
+- Include motion or life-like qualities to add
+- Maintain the essence of the original
+
+Template: "Transform the provided [source type] into [target type].
+Bring it to life by adding [qualities]. Preserve the [core identity/composition]
+while making it [vivid/realistic/dynamic]."
+""",
+            keywords: ["animate", "transform", "bring to life", "3d", "realistic version"],
+        },
+        PromptTemplate {
+            name: "character-360",
+            description: "Character consistency sheets with multiple views",
+            instructions: """
+Transform this into a character consistency instruction:
+- Request multiple views of the same character
+- Specify orientations (front, side, back, 3/4 view)
+- Maintain consistent identity across all views
+- Include character sheet layout preferences
+
+Template: "Create a character reference sheet from the provided image.
+Show [number] views: [view list]. Maintain exact character identity,
+clothing, and proportions across all views. [layout preferences]."
+""",
+            keywords: ["character", "turnaround", "reference sheet", "360", "views", "character sheet"],
+        },
+    ]
+}
+
+pub fn get_prompt_template(name: str) -> PromptTemplate fails { gemini_core.GeminiError } {
+    let key = gemini_core.ascii_lower(name.trim())
+    let all = all_prompt_templates()
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].name == key {
+            return all[i].clone()
+        }
+        i = i + 1u64
+    }
+    let names: Vec<str> = []
+    let j: u64 = 0u64
+    while j < all.len() {
+        names.push(all[j].name.clone())
+        j = j + 1u64
+    }
+    let avail = join_strs(names, ", ")
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unknown template: ${name}. Available templates: ${avail}",
+    }
+}
+
+pub fn detect_category(description: str) -> Option<str> {
+    let lower = gemini_core.ascii_lower(description)
+    let all = all_prompt_templates()
+    let best_name: Option<str> = .None
+    let best_score: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        let tpl = all[i]
+        let score: u64 = 0u64
+        let k: u64 = 0u64
+        while k < tpl.keywords.len() {
+            if lower.contains(tpl.keywords[k]) {
+                score = score + 1u64
+            }
+            k = k + 1u64
+        }
+        if score > best_score {
+            best_score = score
+            best_name = .Some(tpl.name.clone())
+        }
+        i = i + 1u64
+    }
+    best_name
+}
+
+pub fn format_templates_text() -> str {
+    let out = "Available Prompt Templates:\n\n"
+    let all = all_prompt_templates()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let name_pad = pad_right(all[i].name, 12u64)
+        out.push("  ${name_pad} - ${all[i].description}\n")
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_templates_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"templates\":[")
+    let all = all_prompt_templates()
+    let i: u64 = 0u64
+    while i < all.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"name\":")
+        gemini_core.push_json_str(mut b, all[i].name)
+        b.push_str(",\"description\":")
+        gemini_core.push_json_str(mut b, all[i].description)
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}
+
+pub fn build_promptgen_payload(
+    description: str,
+    template: Option<str>,
+    category: Option<str>,
+    style: Option<str>,
+) -> (str, Option<str>) fails { gemini_core.GeminiError } {
+    let detected: Option<str> = match category {
+        .Some(c) => .Some(c.clone()),
+        .None => match template {
+            .Some(_) => .None,
+            .None => detect_category(description),
+        },
+    }
+    let system_prompt = """
+You are an expert prompt engineer for image generation models.
+Transform simple descriptions into detailed, effective image generation prompts.
+
+Follow these principles:
+1. Be specific and descriptive - include details about subjects, objects, and their relationships
+2. Include style, mood, and atmosphere - specify artistic approach and emotional tone
+3. Describe composition and perspective - camera angles, framing, depth
+4. Specify colors and palette - be explicit about color choices
+5. Include technical details - quality level, detail, texture, lighting
+
+Output only the enhanced prompt text, nothing else. Do not include explanations or metadata.
+Make the prompt detailed but concise (aim for 50-100 words).
+"""
+    if template is .Some(tname) {
+        let tpl = get_prompt_template(tname)?
+        system_prompt.push("\n\nUse this template approach:\n")
+        system_prompt.push(tpl.instructions)
+    }
+    let user_prompt = "Transform this simple description into a detailed image generation prompt:\n\n${description}"
+    if detected is .Some(cat) {
+        user_prompt.push("\n\nCategory context: ${cat}")
+    }
+    if style is .Some(st) {
+        user_prompt.push("\nDesired style: ${st}")
+    }
+    let combined = "${system_prompt}\n\n${user_prompt}"
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":")
+    gemini_core.push_json_str(mut b, combined)
+    b.push_str("}]}],\"generationConfig\":{\"temperature\":0.7,\"maxOutputTokens\":500}}")
+    (b.to_str() ?? "{}", detected)
+}
+
+pub fn extract_promptgen_response(
+    resp: std.json.Value,
+    original: str,
+    template_used: Option<str>,
+    category: Option<str>,
+    style: Option<str>,
+    model: str,
+) -> PromptgenResult fails { gemini_core.GeminiError } {
+    let cand = match resp.get_view("candidates") {
+        .Some(v) => match v.at_view(0u64) {
+            .Some(c0) => c0,
+            .None => fail gemini_core.GeminiError {
+                kind: .Protocol,
+                message: "No response from model. The request may have been blocked.",
+            },
+        },
+        .None => fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "No response from model. The request may have been blocked.",
+        },
+    }
+    let part0 = match cand.get_view("content") {
+        .Some(c) => match c.get_view("parts") {
+            .Some(p) => match p.at_view(0u64) {
+                .Some(p0) => p0,
+                .None => fail gemini_core.GeminiError { kind: .Protocol, message: "Empty response from model" },
+            },
+            .None => fail gemini_core.GeminiError { kind: .Protocol, message: "Empty response from model" },
+        },
+        .None => fail gemini_core.GeminiError { kind: .Protocol, message: "Empty response from model" },
+    }
+    let text = match part0.get_view("text") {
+        .Some(t) => t.as_str() ?? "",
+        .None => "",
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail gemini_core.GeminiError { kind: .Protocol, message: "Empty text in response" }
+    }
+    let tokens: u64 = match resp.get_view("usageMetadata") {
+        .Some(u) => match u.get_view("totalTokenCount") {
+            .Some(tc) => tc.as_u64() ?? 0u64,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    PromptgenResult {
+        prompt: trimmed,
+        original: original.clone(),
+        template_used: template_used.clone(),
+        category: category.clone(),
+        style: style.clone(),
+        tokens_used: tokens,
+        estimated_cost_usd: estimate_token_cost(model, tokens),
+    }
+}
+
+pub fn format_promptgen_analysis(r: PromptgenResult) -> str {
+    let sep = "======================================================================"
+    let out = "${sep}\nPrompt Generation Analysis\n${sep}\n\nOriginal Description:\n  ${r.original}\n\n"
+    if r.template_used is .Some(t) { out.push("Template Used: ${t}\n") }
+    if r.category is .Some(c) { out.push("Category: ${c}\n") }
+    if r.style is .Some(s) { out.push("Style: ${s}\n") }
+    let cost_s = gemini_core.format_fixed(r.estimated_cost_usd, 4u64)
+    out.push("Tokens Used: ${r.tokens_used}\nEstimated Cost: $$${cost_s}\n\n${sep}\nGenerated Prompt:\n${sep}\n\n${r.prompt}\n")
+    out
+}
+
+pub fn push_opt_str_json(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(v) => gemini_core.push_json_str(mut b, v),
+        .None => b.push_str("null"),
+    }
+}
+
+pub fn format_promptgen_json(r: PromptgenResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"prompt\":")
+    gemini_core.push_json_str(mut b, r.prompt)
+    b.push_str(",\"original\":")
+    gemini_core.push_json_str(mut b, r.original)
+    b.push_str(",\"template_used\":")
+    push_opt_str_json(mut b, r.template_used)
+    b.push_str(",\"category\":")
+    push_opt_str_json(mut b, r.category)
+    b.push_str(",\"style\":")
+    push_opt_str_json(mut b, r.style)
+    b.push_str(",\"tokens_used\":${r.tokens_used},\"estimated_cost_usd\":${r.estimated_cost_usd}}")
+    gemini_core.dump_json_pretty(b.to_str() ?? "{}")
+}

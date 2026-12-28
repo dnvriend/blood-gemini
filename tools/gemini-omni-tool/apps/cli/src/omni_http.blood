@@ -1,0 +1,167 @@
+/// Gemini Omni HTTP extensions over shared `gemini_client` (Files polling, URI download, media encoding).
+namespace gemini_omni_tool_cli
+
+pub const DEFAULT_OMNI_TIMEOUT_MS: u64 = 300_000u64
+pub const DEFAULT_OMNI_MAX_BYTES: u64 = 268_435_456u64
+pub const DEFAULT_POLL_MS: i64 = 5_000i64
+pub const DEFAULT_MAX_POLLS: u64 = 120u64
+
+pub fn omni_config() -> gemini_client.GeminiConfig {
+    gemini_client.GeminiConfig {
+        api_version: .V1Beta,
+        timeout_ms: DEFAULT_OMNI_TIMEOUT_MS,
+        max_retries: 1u64,
+        max_response_bytes: DEFAULT_OMNI_MAX_BYTES,
+    }
+}
+
+pub fn get_file_descriptor(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    file_id: str,
+) -> std.json.Value needs { http.Client } fails { gemini_core.GeminiError } {
+    let bare = gemini_omni_tool_core.file_id_from_uri(file_id)
+    gemini_client.get_json(config, api_key, "/files/${bare}")?
+}
+
+pub fn wait_for_file_active(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    file_id: str,
+    poll_ms: i64,
+    max_polls: u64,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { gemini_core.GeminiError } {
+    let bare = gemini_omni_tool_core.file_id_from_uri(file_id)
+    let attempt: u64 = 0u64
+    while attempt < max_polls {
+        let descriptor = get_file_descriptor(config, api_key, bare)?
+        let state = gemini_omni_tool_core.file_state_from_value(descriptor)
+        if state == "ACTIVE" {
+            return descriptor
+        }
+        if state == "FAILED" {
+            fail gemini_core.GeminiError {
+                kind: .Server,
+                message: "File ${bare} processing failed.",
+            }
+        }
+        attempt = attempt + 1u64
+        if attempt < max_polls && poll_ms > 0i64 {
+            std.sys.Clock.sleep(std.time.millis(poll_ms))
+        }
+    }
+    fail gemini_core.GeminiError {
+        kind: .TimedOut,
+        message: "Timed out waiting for file ${bare} to become ACTIVE.",
+    }
+}
+
+pub fn download_uri_bytes(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    uri: str,
+) -> Vec<u8> needs { http.Client } fails { gemini_core.GeminiError } {
+    if !uri.starts_with("https://") {
+        fail gemini_core.GeminiError {
+            kind: .Protocol,
+            message: "Refusing non-HTTPS video download URI: ${uri}",
+        }
+    }
+    let req = gemini_client.build_get_request(config, api_key, uri)?
+    let resp = http.Client.execute(req) catch {
+        e => fail gemini_core.GeminiError {
+            kind: .Transport,
+            message: "Request to ${uri} failed: ${e}",
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let body = std.text.from_utf8_slice(resp.body) ?? ""
+        fail gemini_core.GeminiError.from_status(resp.status, uri, body)
+    }
+    resp.body
+}
+
+pub fn write_file_bytes(output_path: str, data: Vec<u8>) needs { std.sys.Fs } fails { gemini_core.GeminiError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(output_path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => fail gemini_core.GeminiError {
+                    kind: .Io,
+                    message: "Failed to create output directory: ${dir}",
+                }
+            }
+        }
+    }
+    std.sys.Fs.write(output_path, data) catch {
+        std.sys.IoError { .. } => fail gemini_core.GeminiError {
+            kind: .Io,
+            message: "Failed to write output file: ${output_path}",
+        }
+    }
+}
+
+pub fn save_video_response(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    response: std.json.Value,
+    out_path: str,
+    poll_ms: i64,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { gemini_core.GeminiError } {
+    let video = gemini_omni_tool_core.extract_video_from_steps(response)?
+    if video.data.is_some() {
+        let raw = gemini_omni_tool_core.extract_video_bytes(response)?
+        write_file_bytes(out_path, raw)?
+        return out_path.clone()
+    }
+    let uri = gemini_omni_tool_core.extract_video_uri(response)?
+    let file_id = gemini_omni_tool_core.file_id_from_uri(uri)
+    let desc = get_file_descriptor(config, api_key, file_id)?
+    if gemini_omni_tool_core.file_state_from_value(desc) != "ACTIVE" {
+        let _ = wait_for_file_active(config, api_key, file_id, poll_ms, DEFAULT_MAX_POLLS)?
+    }
+    let bytes = download_uri_bytes(config, api_key, uri)?
+    write_file_bytes(out_path, bytes)?
+    out_path.clone()
+}
+
+pub fn encode_media_part(
+    config: gemini_client.GeminiConfig,
+    api_key: str,
+    path: str,
+    dry_run: bool,
+    poll_ms: i64,
+) -> gemini_omni_tool_core.InputPart needs { http.Client, std.sys.Clock, std.sys.Fs } fails { gemini_core.GeminiError } {
+    if gemini_core.is_uri(path) {
+        return .FileVideo { uri: path.clone() }
+    }
+    let mime = gemini_omni_tool_core.omni_mime_type_for(path)?
+    if gemini_omni_tool_core.is_video_path(path) {
+        if dry_run {
+            let base = gemini_core.file_basename(path)
+            return .FileVideo { uri: "${gemini_core.BASE_URL_V1BETA}/files/dry-run-${base}" }
+        }
+        let uploaded = gemini_client.upload_file(config, api_key, path, mime)?
+        let fid = gemini_omni_tool_core.file_id_from_uri(uploaded.uri)
+        let _ = wait_for_file_active(config, api_key, fid, poll_ms, DEFAULT_MAX_POLLS)?
+        return .FileVideo { uri: uploaded.uri }
+    }
+    if dry_run {
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return .InlineMedia { media_type: "image", data: "<base64:${path}>", mime_type: mime }
+        }
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail gemini_core.GeminiError {
+            kind: .Io,
+            message: "File not found or unreadable: ${path}",
+        }
+    }
+    let b64 = gemini_core.encode_base64(raw)
+    .InlineMedia { media_type: "image", data: b64, mime_type: mime }
+}

@@ -1,0 +1,128 @@
+namespace gemini_google_maps_tool_cli
+
+const SAMPLE_MAPS_RESPONSE: str = r#"{"candidates":[{"content":{"parts":[{"text":"Great coffee shops in Amsterdam include Bocca Coffee and Lot61."}]},"groundingMetadata":{"groundingChunks":[{"maps":{"title":"Bocca Coffee","uri":"https://maps.google.com/?cid=111","placeId":"places/ChIJ111"}},{"maps":{"title":"Lot61 Coffee Roasters","uri":"https://maps.google.com/?cid=222","placeId":"places/ChIJ222"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":64,"text":"Great coffee shops in Amsterdam include Bocca Coffee and Lot61."},"groundingChunkIndices":[0,1]}],"googleMapsWidgetContextToken":"widgetcontent/ams_tok_001"}}]}"#
+
+test "cli version, help, guide, list-models, and completion" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-google-maps-tool, version 0.1.0"
+
+        let h = dispatch_cli(["--help"])?
+        assert h.stdout.contains("query")
+        assert h.stdout.contains("completion")
+        assert h.stdout.contains("mcp")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("Agent Cheat Sheet")
+        assert g.stdout.contains("maps_query")
+
+        let lm = dispatch_cli(["list-models"])?
+        assert lm.stdout.contains("gemini-3.5-flash-lite")
+
+        let lm_json = dispatch_cli(["list-models", "--json"])?
+        assert lm_json.stdout.contains("\"alias\": \"flash-lite\"")
+
+        let bash = dispatch_cli(["completion", "bash"])?
+        assert bash.stdout.contains("complete -o default")
+
+        let zsh = dispatch_cli(["completion", "zsh"])?
+        assert zsh.stdout.contains("#compdef gemini-google-maps-tool")
+
+        let fish = dispatch_cli(["completion", "fish"])?
+        assert fish.stdout.contains("complete -c gemini-google-maps-tool")
+    }
+}
+
+test "cli query dry-run builds googleMaps payload with latLng and enableWidget" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dry = dispatch_cli([
+            "query",
+            "Italian restaurants nearby",
+            "--lat-lon",
+            "52.37,4.89",
+            "--model",
+            "flash",
+            "--enable-widget",
+            "--dry-run",
+            "-vvv",
+        ])?
+        assert dry.stdout.contains("\"googleMaps\"")
+        assert dry.stdout.contains("\"enableWidget\": true")
+        assert dry.stdout.contains("\"latitude\": 52.37")
+        assert dry.stdout.contains("\"longitude\": 4.89")
+        assert dry.stderr.contains("[INFO] Using model: gemini-2.5-flash")
+        assert dry.stderr.contains("[TRACE] POST")
+    }
+}
+
+test "cli stubbed query JSON default, verbose grounding, and markdown text output" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            200u16,
+            SAMPLE_MAPS_RESPONSE,
+        )
+
+        // Default quiet JSON: response_text only, no grounding_metadata
+        let quiet = dispatch_cli(["query", "Best coffee in Amsterdam", "--api-key", "test-key"])?
+        assert quiet.stdout.contains("Bocca Coffee")
+        assert !quiet.stdout.contains("grounding_metadata")
+        assert quiet.stderr.is_empty()
+
+        // Verbose -v JSON: includes grounding_metadata + INFO logs on stderr
+        let verbose = dispatch_cli(["query", "Best coffee in Amsterdam", "-v", "--lat-lon", "52.37,4.89", "--api-key", "test-key"])?
+        assert verbose.stdout.contains("\"grounding_metadata\"")
+        assert verbose.stdout.contains("\"place_id\": \"places/ChIJ111\"")
+        assert verbose.stdout.contains("\"google_maps_widget_context_token\": \"widgetcontent/ams_tok_001\"")
+        assert verbose.stderr.contains("[INFO] Using location: 52.37, 4.89")
+        assert verbose.stderr.contains("[INFO] Query completed successfully")
+
+        // Double verbose -vv: includes DEBUG logs
+        let debug = dispatch_cli(["query", "Best coffee in Amsterdam", "-vv", "--api-key", "test-key"])?
+        assert debug.stderr.contains("[DEBUG] Found 2 grounding chunks (sources)")
+
+        // Markdown --text output: includes ## Sources with clickable links
+        let md = dispatch_cli(["query", "Best coffee in Amsterdam", "--text", "--api-key", "test-key"])?
+        assert md.stdout.contains("Great coffee shops in Amsterdam")
+        assert md.stdout.contains("## Sources")
+        assert md.stdout.contains("1. [Bocca Coffee](https://maps.google.com/?cid=111)")
+        assert md.stdout.contains("2. [Lot61 Coffee Roasters](https://maps.google.com/?cid=222)")
+    }
+}
+
+test "cli query error handling and exit codes" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        // Usage error: missing query -> exit_code 2
+        let missing = try { let _ = dispatch_cli(["query"])?; 0u8 } catch { CliError { exit_code, .. } => exit_code }
+        assert missing == 2u8
+
+        // Usage error: unknown option -> exit_code 2
+        let bad_flag = try { let _ = dispatch_cli(["query", "hello", "--bogus"])?; 0u8 } catch { CliError { exit_code, .. } => exit_code }
+        assert bad_flag == 2u8
+
+        // Usage error: unsupported shell -> exit_code 2
+        let bad_sh = try { let _ = dispatch_cli(["completion", "csh"])?; 0u8 } catch { CliError { exit_code, .. } => exit_code }
+        assert bad_sh == 2u8
+
+        // Validation error: invalid lat-lon -> exit_code 1
+        let bad_ll = try { let _ = dispatch_cli(["query", "hello", "--lat-lon", "999,4.89"])?; 0u8 } catch { CliError { exit_code, .. } => exit_code }
+        assert bad_ll == 1u8
+
+        // HTTP API error -> exit_code 1
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            403u16,
+            "{\"error\":{\"message\":\"API key invalid\"}}",
+        )
+        let api_err = try {
+            let _ = dispatch_cli(["query", "hello", "--model", "flash", "--api-key", "bad-key"])?
+            0u8
+        } catch {
+            CliError { message, exit_code } => {
+                assert message.contains("HTTP 403")
+                exit_code
+            }
+        }
+        assert api_err == 1u8
+    }
+}

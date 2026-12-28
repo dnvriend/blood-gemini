@@ -1,0 +1,161 @@
+/// Offline CLI integration tests using http.Client.Stub (no network calls).
+namespace gemini_music_tool_cli
+
+priv fn stub_interaction_reply(model: str) -> str {
+    let b64 = gemini_core.encode_base64(std.bytes.of_str("fake-wav-bytes"))
+    "{\"id\":\"i_1\",\"status\":\"completed\",\"model\":\"${model}\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"[Verse]\\nla la\"},{\"type\":\"audio\",\"mime_type\":\"audio/wav\",\"data\":\"${b64}\"}]}]}"
+}
+
+priv fn test_write_str(path: str, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "cli version, help, pricing, completion, and guide" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let ver = dispatch_cli(["--version"])?
+        assert ver.stdout == "gemini-music-tool version 0.1.0"
+
+        let help = dispatch_cli([])?
+        assert help.stdout.contains("music")
+        assert help.stdout.contains("interactions")
+
+        let music_help = dispatch_cli(["music"])?
+        assert music_help.stdout.contains("Generate")
+
+        let cost_def = dispatch_cli(["pricing", "cost"])?
+        assert cost_def.stdout == "lyria-4: 1 request(s) x $0.10 = $0.10"
+
+        let cost_clip = dispatch_cli(["pricing", "cost", "--model", "lyria-3-clip-preview", "--count", "5"])?
+        assert cost_clip.stdout == "lyria-3-clip-preview: 5 request(s) x $0.04 = $0.20"
+
+        let rates = dispatch_cli(["pricing", "rates"])?
+        assert rates.stdout.contains("lyria-4")
+        assert rates.stdout.contains("lyria-3.5")
+        assert rates.stdout.contains("lyria-3-clip-preview")
+
+        let comp = dispatch_cli(["completion", "generate", "zsh"])?
+        assert comp.stdout.contains("#compdef gemini-music-tool")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("lyria-4")
+    }
+}
+
+test "cli dry-run payload parity across generate, edit, and clip" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dry_wav = dispatch_cli(["music", "generate", "a beautiful piano melody", "--dry-run"])?
+        assert dry_wav.stdout.contains("\"model\": \"lyria-4\"")
+        assert dry_wav.stdout.contains("\"mime_type\": \"audio/wav\"")
+
+        let dry_mp3 = dispatch_cli(["music", "generate", "piano", "--format", "mp3", "--dry-run"])?
+        assert !dry_mp3.stdout.contains("response_format")
+
+        let dry_edit = dispatch_cli(["music", "edit", "i_parent", "Replace synth with sax solo", "--dry-run"])?
+        assert dry_edit.stdout.contains("\"previous_interaction_id\": \"i_parent\"")
+        assert dry_edit.stdout.contains("\"mime_type\": \"audio/wav\"")
+
+        let dry_clip = dispatch_cli(["music", "clip", "short guitar piece", "--dry-run"])?
+        assert dry_clip.stdout.contains("\"model\": \"lyria-3-clip-preview\"")
+        assert !dry_clip.stdout.contains("response_format")
+    }
+}
+
+test "cli validation guards reject unsupported combinations" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-music-guard")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let img = std.path.join(tmp.path(), "img.png")
+        test_write_str(img, "x")?
+        let ref_wav = std.path.join(tmp.path(), "loop.wav")
+        test_write_str(ref_wav, "RIFFfake")?
+
+        let img_l4 = try {
+            let _ = dispatch_cli(["music", "generate", "ambient", "--image", img.clone()])?
+            ""
+        } catch { CliError { message } => message }
+        assert img_l4.contains("lyria-3.5")
+
+        let wav_clip = try {
+            let _ = dispatch_cli(["music", "generate", "piano", "--model", "lyria-3-clip-preview", "--format", "wav"])?
+            ""
+        } catch { CliError { message } => message }
+        assert wav_clip.contains("wav")
+
+        let from_legacy = try {
+            let _ = dispatch_cli(["music", "generate", "swap", "--model", "lyria-3.5", "--from", "i_parent"])?
+            ""
+        } catch { CliError { message } => message }
+        assert from_legacy.contains("multi-turn")
+
+        let audio_legacy = try {
+            let _ = dispatch_cli(["music", "generate", "song", "--model", "lyria-3.5", "--audio", ref_wav])?
+            ""
+        } catch { CliError { message } => message }
+        assert audio_legacy.contains("instrumental audio")
+    }
+}
+
+test "cli stubbed generate, edit, clip, interactions get, and files list/delete" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-music-stub")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        http.ClientStubCtrl.on_post("/v1beta/interactions", 200u16, stub_interaction_reply("lyria-4"))
+        http.ClientStubCtrl.on_get("/v1beta/interactions/i_1", 200u16, stub_interaction_reply("lyria-4"))
+        http.ClientStubCtrl.on_get("/v1beta/files", 200u16, "{\"files\":[{\"name\":\"files/abc\",\"mimeType\":\"audio/wav\",\"state\":\"ACTIVE\"}]}")
+        http.ClientStubCtrl.on_get("/v1beta/files/abc", 200u16, "{\"name\":\"files/abc\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\",\"mimeType\":\"audio/wav\",\"state\":\"ACTIVE\"}")
+        http.ClientStubCtrl.on_delete("/v1beta/files/abc", 200u16, "{}")
+
+        let lyrics_f = std.path.join(tmp.path(), "lyrics.txt")
+        test_write_str(lyrics_f, "[Verse]\nhello")?
+        let out_wav = std.path.join(tmp.path(), "out.wav")
+
+        let gen = dispatch_cli([
+            "-v", "music", "generate", "a beautiful piano melody",
+            "--lyrics", lyrics_f,
+            "--out", out_wav.clone(),
+            "--api-key", "test-key",
+        ])?
+        assert gen.stdout.contains("id=i_1 status=completed model=lyria-4")
+        assert gen.stdout.contains("lyrics saved to")
+        assert gen.stdout.contains("prompt saved to")
+        assert gen.stdout.contains("audio saved to")
+        assert std.text.from_utf8_slice(std.sys.Fs.read(out_wav)?)? == "fake-wav-bytes"
+        let prompt_txt = std.sys.Fs.read_text(std.path.join(tmp.path(), "out.prompt.txt"))?
+        assert prompt_txt.contains("[Verse]\nhello")
+        let lyrics_txt = std.sys.Fs.read_text(std.path.join(tmp.path(), "out.lyrics.txt"))?
+        assert lyrics_txt.starts_with("[Verse]")
+
+        let edited_wav = std.path.join(tmp.path(), "edited.wav")
+        let ed = dispatch_cli([
+            "music", "edit", "i_parent", "Replace synth with sax solo",
+            "--out", edited_wav.clone(),
+            "--api-key", "test-key",
+        ])?
+        assert ed.stdout.contains("previous_interaction_id=i_parent")
+        assert std.text.from_utf8_slice(std.sys.Fs.read(edited_wav)?)? == "fake-wav-bytes"
+
+        let again_wav = std.path.join(tmp.path(), "again.wav")
+        let got = dispatch_cli(["interactions", "get", "i_1", "--out", again_wav.clone(), "--api-key", "test-key"])?
+        assert got.stdout.contains("id=i_1")
+        assert std.text.from_utf8_slice(std.sys.Fs.read(again_wav)?)? == "fake-wav-bytes"
+
+        let flist = dispatch_cli(["files", "list", "--api-key", "test-key"])?
+        assert flist.stdout.contains("files/abc")
+
+        let fget = dispatch_cli(["files", "get", "files/abc", "--api-key", "test-key"])?
+        assert fget.stdout.contains("uri=https://generativelanguage.googleapis.com/v1beta/files/abc")
+
+        let fdel = dispatch_cli(["files", "delete", "files/abc", "--api-key", "test-key"])?
+        assert fdel.stdout.contains("deleted files/abc")
+
+        let clip_mp3 = std.path.join(tmp.path(), "clip.mp3")
+        let cl = dispatch_cli(["music", "clip", "short guitar piece", "--out", clip_mp3.clone(), "--api-key", "test-key"])?
+        assert cl.stdout.contains("audio saved to")
+        assert std.text.from_utf8_slice(std.sys.Fs.read(clip_mp3)?)? == "fake-wav-bytes"
+        assert std.sys.Fs.read_text(std.path.join(tmp.path(), "clip.prompt.txt"))? == "short guitar piece\n"
+    }
+}

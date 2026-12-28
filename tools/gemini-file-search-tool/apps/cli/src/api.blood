@@ -1,0 +1,581 @@
+/// File-Search-specific REST helpers built over `blood-gemini` (`gemini_client`) and `http.Client`.
+/// Note: `http.ClientRequest.with_bytes_body` automatically emits `Content-Length` — never add it manually.
+namespace gemini_file_search_tool_cli
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn fs_config() -> gemini_client.GeminiConfig {
+    gemini_client.GeminiConfig {
+        api_version: .V1Beta,
+        timeout_ms: 120_000u64,
+        max_retries: 2u64,
+        max_response_bytes: 67_108_864u64,
+    }
+}
+
+pub fn resolve_api_key(override_key: Option<str>) -> str needs { std.sys.Env } fails { CliError } {
+    gemini_client.resolve_api_key(override_key, true) catch {
+        e => fail CliError { message: e.message }
+    }
+}
+
+priv fn map_gemini_err(prefix: str, e: gemini_core.GeminiError) -> CliError {
+    CliError { message: "${prefix}: ${e.message}" }
+}
+
+priv fn api_patch_json(
+    api_key: str,
+    rel_path: str,
+    payload_json: str,
+) -> std.json.Value needs { http.Client } fails { CliError } {
+    let cfg = fs_config()
+    let url = "${cfg.api_version.base_url()}${rel_path}"
+    let req = try {
+        http.ClientRequest.patch(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_json_body(payload_json)
+            .with_timeout(gemini_client.timeout_for(cfg.timeout_ms))
+            .with_max_response_bytes(cfg.max_response_bytes)
+    } catch {
+        e => fail CliError { message: "invalid HTTP header: ${e}" }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail CliError { message: "PATCH ${url} failed: ${e}" }
+    }
+    gemini_client.parse_json_response(resp, url) catch {
+        e => fail map_gemini_err("Failed to update store", e)
+    }
+}
+
+pub fn api_create_store(api_key: str, display_name: str) -> gemini_file_search_tool_core.StoreInfo needs { http.Client } fails { CliError } {
+    let body = gemini_file_search_tool_core.build_create_store_payload(display_name)
+    let parsed = gemini_client.post_json(fs_config(), api_key, "/fileSearchStores", body) catch {
+        e => fail map_gemini_err("Failed to create store", e)
+    }
+    gemini_file_search_tool_core.parse_store_json(parsed)
+}
+
+pub fn api_list_stores(api_key: str) -> Vec<gemini_file_search_tool_core.StoreInfo> needs { http.Client } fails { CliError } {
+    let all: Vec<gemini_file_search_tool_core.StoreInfo> = []
+    let page_token: Option<str> = .None
+    while true {
+        let rel = match page_token {
+            .None => "/fileSearchStores",
+            .Some(tok) => "/fileSearchStores?pageToken=${gemini_file_search_tool_core.url_encode_query(tok)}",
+        }
+        let parsed = gemini_client.get_json(fs_config(), api_key, rel) catch {
+            e => fail map_gemini_err("Failed to list stores", e)
+        }
+        let (page, next_tok) = gemini_file_search_tool_core.parse_stores_page(parsed)
+        let i: u64 = 0u64
+        while i < page.len() {
+            all.push(gemini_file_search_tool_core.StoreInfo {
+                name: page[i].name.clone(),
+                display_name: page[i].display_name.clone(),
+                size_bytes: page[i].size_bytes,
+                document_count: page[i].document_count,
+            })
+            i = i + 1u64
+        }
+        match next_tok {
+            .Some(t) => if t.is_empty() { break } else { page_token = .Some(t) },
+            .None => break,
+        }
+    }
+    all
+}
+
+pub fn api_resolve_store_name(api_key: str, raw_name: str) -> str needs { http.Client } fails { CliError } {
+    if gemini_file_search_tool_core.is_full_store_name(raw_name) {
+        return raw_name.clone()
+    }
+    let stores = api_list_stores(api_key)?
+    gemini_file_search_tool_core.resolve_store_from_list(raw_name, stores) catch {
+        e => fail CliError { message: e.message }
+    }
+}
+
+pub fn api_list_documents(api_key: str, store_name: str) -> Vec<gemini_file_search_tool_core.DocumentInfo> needs { http.Client } fails { CliError } {
+    let all: Vec<gemini_file_search_tool_core.DocumentInfo> = []
+    let page_token: Option<str> = .None
+    while true {
+        let rel = match page_token {
+            .None => "/${store_name}/documents",
+            .Some(tok) => "/${store_name}/documents?pageToken=${gemini_file_search_tool_core.url_encode_query(tok)}",
+        }
+        let parsed = gemini_client.get_json(fs_config(), api_key, rel) catch {
+            e => {
+                if e.kind == .NotFound {
+                    fail CliError { message: "Store '${store_name}' not found" }
+                }
+                fail map_gemini_err("Failed to list documents", e)
+            }
+        }
+        let (page, next_tok) = gemini_file_search_tool_core.parse_documents_page(parsed)
+        let i: u64 = 0u64
+        while i < page.len() {
+            all.push(gemini_file_search_tool_core.DocumentInfo {
+                name: page[i].name.clone(),
+                display_name: page[i].display_name.clone(),
+                size_bytes: page[i].size_bytes,
+                update_time: page[i].update_time.clone(),
+            })
+            i = i + 1u64
+        }
+        match next_tok {
+            .Some(t) => if t.is_empty() { break } else { page_token = .Some(t) },
+            .None => break,
+        }
+    }
+    all
+}
+
+pub fn api_get_store(api_key: str, store_name: str) -> gemini_file_search_tool_core.StoreInfo needs { http.Client } fails { CliError } {
+    let parsed = gemini_client.get_json(fs_config(), api_key, "/${store_name}") catch {
+        e => {
+            if e.kind == .NotFound { fail CliError { message: "Store '${store_name}' not found" } }
+            fail map_gemini_err("Failed to get store", e)
+        }
+    }
+    let st = gemini_file_search_tool_core.parse_store_json(parsed)
+    let doc_count = st.document_count
+    if doc_count.is_none() {
+        let counted: Option<u64> = try {
+            let docs = api_list_documents(api_key, store_name)?
+            Option.Some(docs.len())
+        } catch {
+            CliError { .. } => Option.None
+        }
+        doc_count = counted
+    }
+    gemini_file_search_tool_core.StoreInfo {
+        name: st.name,
+        display_name: st.display_name,
+        size_bytes: st.size_bytes,
+        document_count: doc_count,
+    }
+}
+
+pub fn api_update_store(api_key: str, store_name: str, display_name: str) -> gemini_file_search_tool_core.StoreInfo needs { http.Client } fails { CliError } {
+    let body = gemini_file_search_tool_core.build_update_store_payload(display_name)
+    let parsed = api_patch_json(api_key, "/${store_name}?updateMask=displayName", body)?
+    gemini_file_search_tool_core.parse_store_json(parsed)
+}
+
+pub fn api_delete_store(api_key: str, store_name: str, force: bool) needs { http.Client } fails { CliError } {
+    let f = if force { "true" } else { "false" }
+    let _ = gemini_client.delete_json(fs_config(), api_key, "/${store_name}?force=${f}") catch {
+        e => {
+            if e.kind == .NotFound { fail CliError { message: "Store '${store_name}' not found" } }
+            fail map_gemini_err("Failed to delete store", e)
+        }
+    }
+}
+
+pub fn api_delete_document(api_key: str, document_name: str, force: bool) needs { http.Client } fails { CliError } {
+    let f = if force { "true" } else { "false" }
+    let _ = gemini_client.delete_json(fs_config(), api_key, "/${document_name}?force=${f}") catch {
+        e => {
+            if e.kind == .NotFound { fail CliError { message: "Document '${document_name}' not found" } }
+            fail map_gemini_err("Failed to delete document", e)
+        }
+    }
+}
+
+pub struct UploadBatchItem {
+    pub file_path: str
+    pub mime_type: str
+    pub metadata_json: str
+    pub raw_bytes: Vec<u8>
+}
+
+priv fn build_upload_start_req(
+    api_key: str,
+    store_name: str,
+    mime_type: str,
+    num_bytes: u64,
+    metadata_json: str,
+) -> http.ClientRequest fails { CliError } {
+    let url = "${gemini_core.UPLOAD_BASE_URL_V1BETA}/${store_name}:uploadToFileSearchStore"
+    let cfg = fs_config()
+    try {
+        http.ClientRequest.post(url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_header("X-Goog-Upload-Protocol", "resumable")?
+            .with_header("X-Goog-Upload-Command", "start")?
+            .with_header("X-Goog-Upload-Header-Content-Length", std.text.show(num_bytes))?
+            .with_header("X-Goog-Upload-Header-Content-Type", mime_type)?
+            .with_json_body(metadata_json)
+            .with_timeout(gemini_client.timeout_for(cfg.timeout_ms))
+    } catch {
+        e => fail CliError { message: "invalid upload start header: ${e}" }
+    }
+}
+
+priv fn build_upload_finalize_req(
+    api_key: str,
+    upload_url: str,
+    move raw: Vec<u8>,
+) -> http.ClientRequest fails { CliError } {
+    let cfg = fs_config()
+    try {
+        http.ClientRequest.post(upload_url)
+            .with_header("x-goog-api-key", api_key)?
+            .with_header("X-Goog-Upload-Offset", "0")?
+            .with_header("X-Goog-Upload-Command", "upload, finalize")?
+            .with_bytes_body(move raw)
+            .with_timeout(gemini_client.timeout_for(cfg.timeout_ms))
+    } catch {
+        e => fail CliError { message: "invalid upload finalize header: ${e}" }
+    }
+}
+
+priv fn extract_upload_url(resp: http.ClientResponse, fallback_url: str) -> str fails { CliError } {
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let body = std.text.from_utf8_slice(resp.body) ?? ""
+        fail CliError { message: "HTTP ${resp.status} from ${fallback_url}: ${body}" }
+    }
+    match resp.headers.get("x-goog-upload-url") {
+        .Some(u) => {
+            if !u.starts_with("https://") {
+                fail CliError { message: "Refusing non-HTTPS upload URL: ${u}" }
+            }
+            u
+        }
+        .None => fail CliError { message: "File Search upload did not return x-goog-upload-url" },
+    }
+}
+
+pub fn api_get_operations_batch(
+    api_key: str,
+    op_names: [str],
+    concurrency: u64,
+) -> Vec<Result<gemini_file_search_tool_core.OperationInfo, CliError>> needs { http.Client } {
+    let cfg = fs_config()
+    let reqs: Vec<http.ClientRequest> = []
+    let urls: Vec<str> = []
+    let i: u64 = 0u64
+    while i < op_names.len() {
+        let url = "${cfg.api_version.base_url()}/${op_names[i]}"
+        urls.push(url.clone())
+        let built: Result<http.ClientRequest, gemini_core.GeminiError> = try {
+            Result.Ok(gemini_client.build_get_request(cfg, api_key, url)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match built {
+            .Ok(r) => reqs.push(r),
+            .Err(err) => return [Result.Err(CliError { message: err.message })],
+        }
+        i = i + 1u64
+    }
+    let eff = if concurrency < 1u64 { 1u64 } else { concurrency }
+    let raw_results = http.Client.execute_all(reqs, eff)
+    let out: Vec<Result<gemini_file_search_tool_core.OperationInfo, CliError>> = []
+    let j: u64 = 0u64
+    while j < raw_results.len() {
+        let u = urls[j]
+        match raw_results[j] {
+            .Err(he) => out.push(Result.Err(CliError { message: "GET ${u} failed: ${he}" })),
+            .Ok(resp) => {
+                let parsed: Result<gemini_file_search_tool_core.OperationInfo, CliError> = try {
+                    let val = gemini_client.parse_json_response(resp, u) catch { e => fail CliError { message: e.message } }
+                    Result.Ok(gemini_file_search_tool_core.parse_operation_json(val))
+                } catch {
+                    e => Result.Err(e)
+                }
+                out.push(parsed)
+            }
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn execute_upload_starts(
+    api_key: str,
+    store_name: str,
+    items: [UploadBatchItem],
+    concurrency: u64,
+) -> Vec<Result<str, CliError>> needs { http.Client } {
+    let start_url = "${gemini_core.UPLOAD_BASE_URL_V1BETA}/${store_name}:uploadToFileSearchStore"
+    let reqs: Vec<http.ClientRequest> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let built: Result<http.ClientRequest, CliError> = try {
+            Result.Ok(build_upload_start_req(api_key, store_name, items[i].mime_type, items[i].raw_bytes.len(), items[i].metadata_json)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match built {
+            .Ok(r) => reqs.push(r),
+            .Err(e) => return [Result.Err(e)],
+        }
+        i = i + 1u64
+    }
+    let eff = if concurrency < 1u64 { 1u64 } else { concurrency }
+    let raw_res = http.Client.execute_all(reqs, eff)
+    let out: Vec<Result<str, CliError>> = []
+    let j: u64 = 0u64
+    while j < raw_res.len() {
+        match raw_res[j] {
+            .Err(he) => out.push(Result.Err(CliError { message: "Upload start failed: ${he}" })),
+            .Ok(resp) => {
+                let r: Result<str, CliError> = try {
+                    Result.Ok(extract_upload_url(resp, start_url)?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                out.push(r)
+            }
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn classify_upload_http_error(file_path: str, err_msg: str) -> gemini_file_search_tool_core.UploadFileResult {
+    let lower = gemini_core.ascii_lower(err_msg)
+    if lower.contains("400") && lower.contains("terminated") {
+        return gemini_file_search_tool_core.UploadFileResult {
+            file: file_path.clone(),
+            status: "failed",
+            error: .Some("Upload blocked (likely content moderation). File may contain content triggering safety filters."),
+            blocked: true,
+        }
+    }
+    gemini_file_search_tool_core.UploadFileResult {
+        file: file_path.clone(),
+        status: "failed",
+        error: .Some("Upload failed: ${err_msg}"),
+    }
+}
+
+priv fn operation_to_upload_result(
+    fp: str,
+    op: gemini_file_search_tool_core.OperationInfo,
+    wait_for_completion: bool,
+) -> gemini_file_search_tool_core.UploadFileResult {
+    if op.error_message is .Some(em) {
+        return gemini_file_search_tool_core.UploadFileResult {
+            file: fp.clone(),
+            status: "failed",
+            operation_name: .Some(op.name.clone()),
+            error: .Some("Upload failed: ${em}"),
+        }
+    }
+    if op.done && wait_for_completion {
+        return gemini_file_search_tool_core.UploadFileResult {
+            file: fp.clone(),
+            status: "completed",
+            document_name: op.document_name.clone(),
+            display_name: .Some(fp.clone()),
+            operation_name: .Some(op.name.clone()),
+            operation_done: true,
+        }
+    }
+    gemini_file_search_tool_core.UploadFileResult {
+        file: fp.clone(),
+        status: "pending",
+        operation_name: .Some(op.name.clone()),
+        operation_done: op.done,
+    }
+}
+
+priv fn collect_pending_indices(results: [gemini_file_search_tool_core.UploadFileResult]) -> (Vec<u64>, Vec<str>) {
+    let idxs: Vec<u64> = []
+    let ops: Vec<str> = []
+    let i: u64 = 0u64
+    while i < results.len() {
+        if results[i].status == "pending" {
+            if results[i].operation_name is .Some(opn) {
+                if !opn.is_empty() {
+                    idxs.push(i)
+                    ops.push(opn.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    (idxs, ops)
+}
+
+priv fn poll_pending_uploads(
+    api_key: str,
+    mut results: Vec<gemini_file_search_tool_core.UploadFileResult>,
+    concurrency: u64,
+) needs { http.Client, std.sys.Clock } {
+    let interval_ms: u64 = 2000u64
+    let max_interval_ms: u64 = 30_000u64
+    let attempt: u64 = 0u64
+    while attempt < 60u64 {
+        let (pending_idx, pending_ops) = collect_pending_indices(results)
+        if pending_ops.is_empty() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: (interval_ms * 1_000_000u64).to_i64() })
+        let polled = api_get_operations_batch(api_key, pending_ops, concurrency)
+        let k: u64 = 0u64
+        while k < polled.len() && k < pending_idx.len() {
+            let idx = pending_idx[k]
+            let fp = results[idx].file.clone()
+            match polled[k] {
+                .Err(err) => {
+                    results[idx] = gemini_file_search_tool_core.UploadFileResult {
+                        file: fp,
+                        status: "failed",
+                        operation_name: results[idx].operation_name.clone(),
+                        error: .Some("Polling failed: ${err.message}"),
+                    }
+                }
+                .Ok(op) => {
+                    results[idx] = operation_to_upload_result(fp, op, true)
+                }
+            }
+            k = k + 1u64
+        }
+        let next_ms = (interval_ms * 3u64) / 2u64
+        interval_ms = if next_ms > max_interval_ms { max_interval_ms } else { next_ms }
+        attempt = attempt + 1u64
+    }
+}
+
+priv fn apply_finalize_batch(
+    mut results: Vec<gemini_file_search_tool_core.UploadFileResult>,
+    fin_reqs: [http.ClientRequest],
+    fin_indices: [u64],
+    fin_urls: [str],
+    concurrency: u64,
+    wait_for_completion: bool,
+) needs { http.Client } {
+    if fin_reqs.is_empty() { return }
+    let eff = if concurrency < 1u64 { 1u64 } else { concurrency }
+    let fin_res = http.Client.execute_all(fin_reqs, eff)
+    let k: u64 = 0u64
+    while k < fin_res.len() && k < fin_indices.len() {
+        let idx = fin_indices[k]
+        let fp = results[idx].file.clone()
+        let u = fin_urls[k]
+        match fin_res[k] {
+            .Err(he) => results[idx] = classify_upload_http_error(fp, "finalize failed: ${he}"),
+            .Ok(resp) => {
+                let parsed_op: Result<gemini_file_search_tool_core.OperationInfo, CliError> = try {
+                    let val = gemini_client.parse_json_response(resp, u) catch { e => fail CliError { message: e.message } }
+                    Result.Ok(gemini_file_search_tool_core.parse_operation_json(val))
+                } catch {
+                    e => Result.Err(e)
+                }
+                match parsed_op {
+                    .Err(err) => results[idx] = classify_upload_http_error(fp, err.message),
+                    .Ok(op) => results[idx] = operation_to_upload_result(fp, op, wait_for_completion),
+                }
+            }
+        }
+        k = k + 1u64
+    }
+}
+
+/// Upload a batch of validated files concurrently over Blood's pooled HTTP client.
+pub fn api_upload_batch_concurrent(
+    api_key: str,
+    store_name: str,
+    move items: Vec<UploadBatchItem>,
+    concurrency: u64,
+    wait_for_completion: bool,
+) -> Vec<gemini_file_search_tool_core.UploadFileResult> needs { http.Client, std.sys.Clock } {
+    if items.is_empty() { return [] }
+    let start_results = execute_upload_starts(api_key, store_name, items, concurrency)
+    let results: Vec<gemini_file_search_tool_core.UploadFileResult> = []
+    let fin_reqs: Vec<http.ClientRequest> = []
+    let fin_indices: Vec<u64> = []
+    let fin_urls: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let fp = items[i].file_path.clone()
+        if i >= start_results.len() {
+            results.push(classify_upload_http_error(fp, "upload start missing"))
+        } else {
+            match start_results[i] {
+                .Err(err) => results.push(classify_upload_http_error(fp, err.message)),
+                .Ok(u_url) => {
+                    let raw_copy = items[i].raw_bytes.clone()
+                    let built: Result<http.ClientRequest, CliError> = try {
+                        Result.Ok(build_upload_finalize_req(api_key, u_url, move raw_copy)?)
+                    } catch { e => Result.Err(e) }
+                    match built {
+                        .Err(err) => results.push(classify_upload_http_error(fp, err.message)),
+                        .Ok(req) => {
+                            fin_indices.push(results.len())
+                            fin_urls.push(u_url.clone())
+                            fin_reqs.push(req)
+                            results.push(gemini_file_search_tool_core.UploadFileResult { file: fp, status: "pending" })
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    apply_finalize_batch(mut results, fin_reqs, fin_indices, fin_urls, concurrency, wait_for_completion)
+    if wait_for_completion {
+        poll_pending_uploads(api_key, mut results, concurrency)
+    }
+    results
+}
+
+pub struct ApiQueryRequest {
+    pub api_key: str
+    pub store_name: str
+    pub prompt: str
+    pub model: str
+    pub metadata_filter: Option<str> = .None
+    pub include_grounding: bool = false
+    pub thinking_level: Option<str> = .None
+}
+
+pub struct ApiEnhanceRequest {
+    pub api_key: str
+    pub prompt: str
+    pub mode: str
+    pub model: str
+}
+
+pub fn api_query_store(req: ApiQueryRequest) -> gemini_file_search_tool_core.QueryResponse needs { http.Client } fails { CliError } {
+    let payload = gemini_file_search_tool_core.build_query_payload(
+        req.store_name, req.prompt, req.model, req.metadata_filter, req.thinking_level,
+    ) catch { e => fail CliError { message: e.message, exit_code: 2u8 } }
+    let parsed = gemini_client.generate_content(fs_config(), req.api_key, req.model, payload) catch {
+        e => {
+            if e.kind == .NotFound { fail CliError { message: "Store '${req.store_name}' not found" } }
+            fail map_gemini_err("Query failed", e)
+        }
+    }
+    gemini_file_search_tool_core.parse_query_response(parsed, req.include_grounding)
+}
+
+pub fn api_enhance_query(req: ApiEnhanceRequest) -> (str, gemini_file_search_tool_core.UsageMetadata) needs { http.Client } fails { CliError } {
+    let enh_prompt = gemini_file_search_tool_core.build_enhancement_prompt(req.mode, req.prompt) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    let payload = gemini_file_search_tool_core.build_enhance_payload(enh_prompt)
+    let parsed = gemini_client.generate_content(fs_config(), req.api_key, req.model, payload) catch {
+        e => fail map_gemini_err("Query enhancement failed", e)
+    }
+    gemini_file_search_tool_core.parse_enhance_response(parsed) catch {
+        e => fail CliError { message: "Query enhancement failed: ${e.message}" }
+    }
+}

@@ -1,0 +1,625 @@
+/// Pure JSON request builders, Gemini REST response parsers, and output formatters
+/// for File Search stores, documents, operations, queries, and grounding metadata.
+namespace gemini_file_search_tool_core
+
+pub struct DocumentInfo {
+    pub name: str
+    pub display_name: str
+    pub size_bytes: u64 = 0u64
+    pub update_time: str = ""
+}
+
+pub struct UploadMetaConfig {
+    pub display_name: str
+    pub mime_type: str
+    pub title: Option<str> = .None
+    pub url: Option<str> = .None
+    pub file_name: Option<str> = .None
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS
+    pub max_overlap: u64 = DEFAULT_MAX_OVERLAP
+}
+
+pub struct OperationInfo {
+    pub name: str
+    pub done: bool = false
+    pub document_name: Option<str> = .None
+    pub error_code: Option<i64> = .None
+    pub error_message: Option<str> = .None
+    pub metadata_json: str = "{}"
+}
+
+pub struct GroundingChunk {
+    pub title: Option<str> = .None
+    pub text: Option<str> = .None
+    pub score: Option<f64> = .None
+}
+
+pub struct QueryResponse {
+    pub response_text: str
+    pub usage: UsageMetadata
+    pub has_grounding: bool = false
+    pub grounding_chunks: Vec<GroundingChunk> = []
+}
+
+pub struct EnhancementInfo {
+    pub original_query: str
+    pub enhanced_query: str
+    pub mode: str
+    pub model: str
+    pub usage: UsageMetadata
+}
+
+pub struct UploadFileResult {
+    pub file: str
+    pub status: str
+    pub document_name: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub operation_name: Option<str> = .None
+    pub operation_done: bool = false
+    pub reason: Option<str> = .None
+    pub error: Option<str> = .None
+    pub blocked: bool = false
+}
+
+pub struct DryRunEntry {
+    pub file: str
+    pub size_bytes: u64
+}
+
+pub struct SyncOpResult {
+    pub file: str
+    pub status: str
+    pub remote_id: Option<str> = .None
+    pub operation: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub error_code: Option<i64> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Request payload builders
+// ---------------------------------------------------------------------------
+
+pub fn build_create_store_payload(display_name: str) -> str {
+    "{\"displayName\":${gemini_core.json_quote(display_name)}}"
+}
+
+pub fn build_update_store_payload(display_name: str) -> str {
+    "{\"displayName\":${gemini_core.json_quote(display_name)}}"
+}
+
+pub fn build_upload_metadata_payload(config: UploadMetaConfig) -> str {
+    let out = "{\"displayName\":${gemini_core.json_quote(config.display_name)}"
+    if !config.mime_type.is_empty() {
+        out.push(",\"mimeType\":${gemini_core.json_quote(config.mime_type)}")
+    }
+    if config.max_tokens != DEFAULT_MAX_TOKENS || config.max_overlap != DEFAULT_MAX_OVERLAP {
+        out.push(",\"chunkingConfig\":{\"whiteSpaceConfig\":{\"maxTokensPerChunk\":${config.max_tokens},\"maxOverlapTokens\":${config.max_overlap}}}")
+    }
+    let metas: Vec<str> = []
+    if config.title is .Some(t) {
+        if !t.is_empty() {
+            metas.push("{\"key\":\"title\",\"stringValue\":${gemini_core.json_quote(t)}}")
+        }
+    }
+    if config.url is .Some(u) {
+        if !u.is_empty() {
+            metas.push("{\"key\":\"url\",\"stringValue\":${gemini_core.json_quote(u)}}")
+        }
+    }
+    if config.file_name is .Some(f) {
+        if !f.is_empty() {
+            metas.push("{\"key\":\"file_name\",\"stringValue\":${gemini_core.json_quote(f)}}")
+        }
+    }
+    if !metas.is_empty() {
+        out.push(",\"customMetadata\":[")
+        out.push(join_csv(metas))
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn build_query_payload(
+    store_name: str,
+    prompt: str,
+    model: str,
+    metadata_filter: Option<str>,
+    thinking_level: Option<str>,
+) -> str fails { FsError } {
+    let fs = "{\"fileSearchStoreNames\":[${gemini_core.json_quote(store_name)}]"
+    if metadata_filter is .Some(flt) {
+        if !flt.is_empty() {
+            fs.push(",\"metadataFilter\":${gemini_core.json_quote(flt)}")
+        }
+    }
+    fs.push("}")
+
+    let out = "{\"contents\":[{\"parts\":[{\"text\":${gemini_core.json_quote(prompt)}}]}],\"tools\":[{\"fileSearch\":${fs}}]"
+    if thinking_level is .Some(lvl) {
+        if !lvl.is_empty() && is_gemini3_model(model) {
+            let norm_lvl = validate_thinking_level(lvl)?
+            out.push(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":${gemini_core.json_quote(norm_lvl)}}}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn build_enhance_payload(enhancement_prompt: str) -> str {
+    "{\"contents\":[{\"parts\":[{\"text\":${gemini_core.json_quote(enhancement_prompt)}}]}],\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":2048}}"
+}
+
+// ---------------------------------------------------------------------------
+// Response parsers
+// ---------------------------------------------------------------------------
+
+priv fn get_str_field(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn get_opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn get_u64_flexible(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.as_u64() is .Some(n) { return .Some(n) }
+            if v.as_str() is .Some(s) {
+                let parsed = std.text.parse_u64(s.trim()) catch {
+                    std.Malformed { .. } => return .None
+                    std.Overflow { .. } => return .None
+                }
+                return .Some(parsed)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_store_json(val: std.json.Value) -> StoreInfo {
+    let name = get_str_field(val, "name")
+    let display = get_str_field(val, "displayName")
+    let size_opt = parse_store_size(val)
+    let doc_count = get_u64_flexible(val, "activeDocumentsCount")
+    StoreInfo {
+        name: name,
+        display_name: display,
+        size_bytes: size_opt,
+        document_count: doc_count,
+    }
+}
+
+priv fn parse_store_size(val: std.json.Value) -> Option<u64> {
+    let keys = ["sizeBytes", "size_bytes", "storageSize", "size", "totalSize", "storageBytes", "bytesUsed"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if get_u64_flexible(val, keys[i]) is .Some(n) {
+            return .Some(n)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn parse_stores_page(val: std.json.Value) -> (Vec<StoreInfo>, Option<str>) {
+    let stores: Vec<StoreInfo> = []
+    if val.get_view("fileSearchStores") is .Some(arr) {
+        let i: u64 = 0u64
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                stores.push(parse_store_json(item.clone()))
+            }
+            i = i + 1u64
+        }
+    }
+    let next_tok = get_opt_str_field(val, "nextPageToken")
+    (stores, next_tok)
+}
+
+pub fn parse_documents_page(val: std.json.Value) -> (Vec<DocumentInfo>, Option<str>) {
+    let docs: Vec<DocumentInfo> = []
+    if val.get_view("documents") is .Some(arr) {
+        let i: u64 = 0u64
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                let d = item.clone()
+                docs.push(DocumentInfo {
+                    name: get_str_field(d, "name"),
+                    display_name: get_str_field(d, "displayName"),
+                    size_bytes: get_u64_flexible(d, "sizeBytes") ?? 0u64,
+                    update_time: get_str_field(d, "updateTime"),
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    let next_tok = get_opt_str_field(val, "nextPageToken")
+    (docs, next_tok)
+}
+
+pub fn parse_operation_json(val: std.json.Value) -> OperationInfo {
+    let name = get_str_field(val, "name")
+    let done = match val.get_view("done") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let meta_json = match val.get_view("metadata") {
+        .Some(v) => v.encode(),
+        .None => "{}",
+    }
+    let doc_name: Option<str> = match val.get_view("response") {
+        .Some(r) => {
+            let rv = r.clone()
+            let dn = get_opt_str_field(rv, "documentName")
+            if dn.is_some() { dn } else { get_opt_str_field(rv, "document_name") }
+        }
+        .None => .None,
+    }
+    let err_code: Option<i64> = .None
+    let err_msg: Option<str> = .None
+    if val.get_view("error") is .Some(ev) {
+        let err_obj = ev.clone()
+        err_code = match err_obj.get_view("code") {
+            .Some(c) => c.as_i64(),
+            .None => .None,
+        }
+        err_msg = match err_obj.get_view("message") {
+            .Some(m) => m.as_str(),
+            .None => .Some(err_obj.encode()),
+        }
+    }
+    OperationInfo {
+        name: name,
+        done: done,
+        document_name: doc_name,
+        error_code: err_code,
+        error_message: err_msg,
+        metadata_json: meta_json,
+    }
+}
+
+priv fn parse_usage_metadata(val: std.json.Value) -> UsageMetadata {
+    match val.get_view("usageMetadata") {
+        .Some(u) => {
+            let uv = u.clone()
+            UsageMetadata {
+                prompt_tokens: get_u64_flexible(uv, "promptTokenCount") ?? 0u64,
+                candidates_tokens: get_u64_flexible(uv, "candidatesTokenCount") ?? 0u64,
+                total_tokens: get_u64_flexible(uv, "totalTokenCount") ?? 0u64,
+                present: true,
+            }
+        }
+        .None => UsageMetadata {},
+    }
+}
+
+priv fn extract_candidate_text(cand: std.json.Value) -> str {
+    let out = ""
+    if cand.get_view("content") is .Some(c) {
+        if c.get_view("parts") is .Some(parts) {
+            let i: u64 = 0u64
+            while i < parts.len() {
+                if parts.at_view(i) is .Some(p) {
+                    if p.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(t) {
+                            out.push(t)
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_grounding_chunks(cand: std.json.Value) -> (bool, Vec<GroundingChunk>) {
+    let chunks: Vec<GroundingChunk> = []
+    match cand.get_view("groundingMetadata") {
+        .None => return (false, chunks),
+        .Some(gm) => {
+            if gm.get_view("groundingChunks") is .Some(arr) {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        let ch = item.clone()
+                        let title: Option<str> = .None
+                        let text: Option<str> = .None
+                        if ch.get_view("retrievedContext") is .Some(ctx) {
+                            let cv = ctx.clone()
+                            title = get_opt_str_field(cv, "title")
+                            text = get_opt_str_field(cv, "text")
+                        }
+                        let score: Option<f64> = match ch.get_view("score") {
+                            .Some(sv) => sv.as_f64(),
+                            .None => .None,
+                        }
+                        chunks.push(GroundingChunk { title: title, text: text, score: score })
+                    }
+                    i = i + 1u64
+                }
+            }
+            (true, chunks)
+        }
+    }
+}
+
+pub fn parse_query_response(val: std.json.Value, include_grounding: bool) -> QueryResponse {
+    let text = ""
+    let has_grounding = false
+    let chunks: Vec<GroundingChunk> = []
+    if val.get_view("candidates") is .Some(cands) {
+        if cands.at_view(0u64) is .Some(first) {
+            let cand = first.clone()
+            text = extract_candidate_text(cand)
+            if include_grounding {
+                let (hg, gc) = extract_grounding_chunks(cand)
+                has_grounding = hg
+                chunks = gc
+            }
+        }
+    }
+    QueryResponse {
+        response_text: text,
+        usage: parse_usage_metadata(val),
+        has_grounding: has_grounding,
+        grounding_chunks: chunks,
+    }
+}
+
+pub fn parse_enhance_response(val: std.json.Value) -> (str, UsageMetadata) fails { FsError } {
+    let parsed = parse_query_response(val, false)
+    let cleaned = parsed.response_text.trim()
+    if cleaned.is_empty() {
+        let details = "Enhancement produced empty query."
+        if val.get_view("candidates") is .Some(cands) {
+            if cands.at_view(0u64) is .Some(first) {
+                if first.get_view("finishReason") is .Some(fr) {
+                    if fr.as_str() is .Some(reason) {
+                        details.push(" Finish reason: ${reason}.")
+                    }
+                }
+            }
+        }
+        fail FsError { message: details }
+    }
+    (cleaned, parsed.usage)
+}
+
+// ---------------------------------------------------------------------------
+// JSON & text output formatters
+// ---------------------------------------------------------------------------
+
+pub fn join_csv(items: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_store_compact(st: StoreInfo) -> str {
+    let out = "{\"name\":${gemini_core.json_quote(st.name)},\"display_name\":${gemini_core.json_quote(st.display_name)}"
+    if st.size_bytes is .Some(sz) {
+        out.push(",\"size_bytes\":${sz},\"size\":${gemini_core.json_quote(format_size_human(sz))}")
+    }
+    if st.document_count is .Some(dc) {
+        out.push(",\"document_count\":${dc}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn format_store_json(st: StoreInfo) -> str {
+    gemini_core.dump_json_pretty(format_store_compact(st))
+}
+
+pub fn format_stores_json(stores: [StoreInfo]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < stores.len() {
+        items.push("{\"name\":${gemini_core.json_quote(stores[i].name)},\"display_name\":${gemini_core.json_quote(stores[i].display_name)}}")
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("[${join_csv(items)}]")
+}
+
+pub fn format_documents_json(docs: [DocumentInfo]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < docs.len() {
+        items.push("{\"name\":${gemini_core.json_quote(docs[i].name)},\"display_name\":${gemini_core.json_quote(docs[i].display_name)}}")
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("[${join_csv(items)}]")
+}
+
+pub fn format_deleted_json(resource_name: str) -> str {
+    gemini_core.dump_json_pretty("{\"status\":\"deleted\",\"name\":${gemini_core.json_quote(resource_name)}}")
+}
+
+pub fn format_usage_compact(u: UsageMetadata) -> str {
+    if !u.present { return "null" }
+    "{\"prompt_token_count\":${u.prompt_tokens},\"candidates_token_count\":${u.candidates_tokens},\"total_token_count\":${u.total_tokens}}"
+}
+
+pub fn format_cost_compact(c: CostEstimate) -> str {
+    "{\"input_cost_usd\":${format_decimal_8(c.input_cost_usd)},\"output_cost_usd\":${format_decimal_8(c.output_cost_usd)},\"total_cost_usd\":${format_decimal_8(c.total_cost_usd)},\"currency\":\"USD\",\"model\":${gemini_core.json_quote(c.model)},\"note\":\"Estimated cost based on current pricing. Subject to change.\"}"
+}
+
+pub fn format_aggregated_cost_compact(enh_cost: Option<CostEstimate>, q_cost: Option<CostEstimate>) -> str {
+    let out = "{\"currency\":\"USD\""
+    let total = 0.0
+    if enh_cost is .Some(ec) {
+        out.push(",\"enhancement\":${format_cost_compact(ec)}")
+        total = total + ec.total_cost_usd
+    }
+    if q_cost is .Some(qc) {
+        out.push(",\"query\":${format_cost_compact(qc)}")
+        total = total + qc.total_cost_usd
+    }
+    out.push(",\"total_cost_usd\":${format_decimal_8(total)}}")
+    out
+}
+
+pub fn format_enhancement_compact(e: EnhancementInfo) -> str {
+    "{\"original_query\":${gemini_core.json_quote(e.original_query)},\"enhanced_query\":${gemini_core.json_quote(e.enhanced_query)},\"mode\":${gemini_core.json_quote(e.mode)},\"model\":${gemini_core.json_quote(e.model)},\"usage_metadata\":${format_usage_compact(e.usage)}}"
+}
+
+priv fn format_opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => gemini_core.json_quote(s),
+        .None => "null",
+    }
+}
+
+priv fn format_grounding_compact(chunks: [GroundingChunk]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let ch = chunks[i]
+        let obj = "{\"retrieved_context\":{\"title\":${format_opt_str_json(ch.title)},\"text\":${format_opt_str_json(ch.text)}}"
+        if ch.score is .Some(sc) {
+            obj.push(",\"score\":${format_decimal_8(sc)}")
+        }
+        obj.push("}")
+        items.push(obj)
+        i = i + 1u64
+    }
+    "{\"grounding_chunks\":[${join_csv(items)}]}"
+}
+
+@derive(Copy)
+pub struct QueryFormatOptions {
+    pub include_grounding: bool = false
+    pub show_cost: bool = false
+}
+
+pub fn format_query_result_json(
+    resp: QueryResponse,
+    options: QueryFormatOptions,
+    enhancement: Option<EnhancementInfo>,
+    enh_cost: Option<CostEstimate>,
+    query_cost: Option<CostEstimate>,
+) -> str {
+    let out = "{\"response_text\":${gemini_core.json_quote(resp.response_text)},\"usage_metadata\":${format_usage_compact(resp.usage)}"
+    if options.include_grounding && resp.has_grounding {
+        out.push(",\"grounding_metadata\":${format_grounding_compact(resp.grounding_chunks)}")
+    }
+    if enhancement is .Some(e) {
+        out.push(",\"enhancement\":${format_enhancement_compact(e)}")
+    }
+    if options.show_cost && (enh_cost.is_some() || query_cost.is_some()) {
+        out.push(",\"estimated_cost\":${format_aggregated_cost_compact(enh_cost, query_cost)}")
+    }
+    out.push("}")
+    gemini_core.dump_json_pretty(out)
+}
+
+pub fn format_dry_run_enhancement_json(e: EnhancementInfo, enh_cost: Option<CostEstimate>, show_cost: bool) -> str {
+    let out = "{\"enhancement\":${format_enhancement_compact(e)}"
+    if show_cost {
+        if enh_cost is .Some(ec) {
+            out.push(",\"estimated_cost\":${format_cost_compact(ec)}")
+        }
+    }
+    out.push("}")
+    gemini_core.dump_json_pretty(out)
+}
+
+pub fn format_dry_run_json(entries: [DryRunEntry]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let mb = e.size_bytes.to_f64() / (1024.0 * 1024.0)
+        items.push("{\"file\":${gemini_core.json_quote(e.file)},\"size_bytes\":${e.size_bytes},\"size_mb\":${gemini_core.format_fixed(mb, 2u64)}}")
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("[${join_csv(items)}]")
+}
+
+priv fn format_single_upload_result(r: UploadFileResult) -> str {
+    let out = "{\"file\":${gemini_core.json_quote(r.file)},\"status\":${gemini_core.json_quote(r.status)}"
+    if r.operation_name is .Some(op) {
+        out.push(",\"operation_name\":${gemini_core.json_quote(op)}")
+        if r.status == "pending" {
+            let done_str = if r.operation_done { "true" } else { "false" }
+            out.push(",\"operation\":{\"name\":${gemini_core.json_quote(op)},\"done\":${done_str},\"metadata\":{}}")
+        }
+    }
+    if r.document_name is .Some(dn) {
+        let disp = r.display_name ?? r.file.clone()
+        out.push(",\"document\":{\"name\":${gemini_core.json_quote(dn)},\"display_name\":${gemini_core.json_quote(disp)}}")
+    }
+    if r.reason is .Some(rsn) {
+        out.push(",\"reason\":${gemini_core.json_quote(rsn)}")
+    }
+    if r.error is .Some(err) {
+        out.push(",\"error\":${gemini_core.json_quote(err)}")
+    }
+    if r.blocked {
+        out.push(",\"blocked\":true")
+    }
+    out.push("}")
+    out
+}
+
+pub fn format_upload_results_json(results: [UploadFileResult]) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < results.len() {
+        items.push(format_single_upload_result(results[i]))
+        i = i + 1u64
+    }
+    gemini_core.dump_json_pretty("[${join_csv(items)}]")
+}
+
+pub fn format_sync_result_json(
+    total: u64,
+    synced: u64,
+    failed: u64,
+    still_pending: u64,
+    ops: [SyncOpResult],
+) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let o = ops[i]
+        let s = "{\"file\":${gemini_core.json_quote(o.file)},\"status\":${gemini_core.json_quote(o.status)}"
+        if o.remote_id is .Some(rid) {
+            s.push(",\"remote_id\":${gemini_core.json_quote(rid)}")
+        }
+        if o.operation is .Some(opn) {
+            s.push(",\"operation\":${gemini_core.json_quote(opn)}")
+        }
+        if o.error_message is .Some(em) {
+            s.push(",\"error\":{")
+            if o.error_code is .Some(ec) {
+                s.push("\"code\":${ec},")
+            }
+            s.push("\"message\":${gemini_core.json_quote(em)}}")
+        }
+        s.push("}")
+        items.push(s)
+        i = i + 1u64
+    }
+    let body = "{\"status\":\"success\",\"total\":${total},\"synced\":${synced},\"failed\":${failed},\"still_pending\":${still_pending},\"operations\":[${join_csv(items)}]}"
+    gemini_core.dump_json_pretty(body)
+}
+
+pub fn format_sync_result_text(total: u64, synced: u64, failed: u64, still_pending: u64) -> str {
+    "Sync Summary:\n  Total operations: ${total}\n  Synced: ${synced}\n  Failed: ${failed}\n  Still pending: ${still_pending}"
+}

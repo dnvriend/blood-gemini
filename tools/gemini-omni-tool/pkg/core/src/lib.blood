@@ -1,0 +1,208 @@
+/// Pure Gemini Omni constants, enums, MIME rules, and URI helpers (zero I/O, caps: []).
+namespace gemini_omni_tool_core
+
+pub const APP_NAME: str = "gemini-omni-tool"
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL: str = "gemini-omni-1.2-flash"
+
+pub const INPUT_TOKEN_PRICE_PER_M: f64 = 1.50
+pub const TEXT_OUTPUT_TOKEN_PRICE_PER_M: f64 = 9.00
+pub const VIDEO_OUTPUT_TOKEN_PRICE_PER_M: f64 = 17.50
+
+pub const TOKENS_PER_IMAGE: u64 = 1120u64
+pub const TOKENS_PER_AUDIO_SECOND: u64 = 32u64
+pub const TOKENS_PER_INPUT_VIDEO_SECOND: u64 = 5792u64
+
+pub const MAX_INPUT_IMAGES: u64 = 10u64
+pub const MAX_VIDEOS_PER_PROMPT: u64 = 3u64
+pub const MAX_INPUT_VIDEO_SECONDS: u64 = 10u64
+pub const MAX_TOTAL_VIDEO_SECONDS: u64 = 40u64
+
+pub fn version_line() -> str {
+    "${APP_NAME} version ${APP_VERSION}"
+}
+
+@derive(Copy, Eq)
+pub enum AspectRatio {
+    Landscape
+    Portrait
+}
+
+pub fn AspectRatio.as_str(a: AspectRatio) -> str {
+    match a {
+        .Landscape => "16:9",
+        .Portrait => "9:16",
+    }
+}
+
+pub fn AspectRatio.parse(raw: str) -> AspectRatio fails { gemini_core.GeminiError } {
+    if raw == "16:9" { return .Landscape }
+    if raw == "9:16" { return .Portrait }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Invalid aspect ratio '${raw}' (expected 16:9 or 9:16).",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Resolution {
+    R360p
+    R720p
+    R1080p
+    R4k
+}
+
+pub fn Resolution.as_str(r: Resolution) -> str {
+    match r {
+        .R360p => "360p",
+        .R720p => "720p",
+        .R1080p => "1080p",
+        .R4k => "4k",
+    }
+}
+
+pub fn Resolution.tokens_per_second(r: Resolution) -> u64 {
+    match r {
+        .R360p => 1931u64,
+        .R720p => 5792u64,
+        .R1080p => 8688u64,
+        .R4k => 17376u64,
+    }
+}
+
+pub fn Resolution.parse(raw: str) -> Resolution fails { gemini_core.GeminiError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "360p" { return .R360p }
+    if lower == "720p" { return .R720p }
+    if lower == "1080p" { return .R1080p }
+    if lower == "4k" { return .R4k }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Invalid resolution '${raw}' (expected 360p, 720p, 1080p, or 4k).",
+    }
+}
+
+pub fn all_resolutions() -> Vec<Resolution> {
+    [.R360p, .R720p, .R1080p, .R4k]
+}
+
+@derive(Copy, Eq)
+pub enum VideoTask {
+    TextToVideo
+    ImageToVideo
+    ReferenceToVideo
+    Edit
+    Extend
+}
+
+pub fn VideoTask.as_str(t: VideoTask) -> str {
+    match t {
+        .TextToVideo => "text_to_video",
+        .ImageToVideo => "image_to_video",
+        .ReferenceToVideo => "reference_to_video",
+        .Edit => "edit",
+        .Extend => "extend",
+    }
+}
+
+pub fn VideoTask.parse(raw: str) -> VideoTask fails { gemini_core.GeminiError } {
+    let lower = gemini_core.ascii_lower(raw.trim())
+    if lower == "text_to_video" { return .TextToVideo }
+    if lower == "image_to_video" { return .ImageToVideo }
+    if lower == "reference_to_video" { return .ReferenceToVideo }
+    if lower == "edit" { return .Edit }
+    if lower == "extend" { return .Extend }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Invalid video task '${raw}' (expected text_to_video, image_to_video, reference_to_video, edit, or extend).",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DeliveryMode {
+    Inline
+    Uri
+}
+
+pub fn DeliveryMode.as_str(d: DeliveryMode) -> str {
+    match d {
+        .Inline => "inline",
+        .Uri => "uri",
+    }
+}
+
+pub fn delivery_for_resolution(resolution: Option<Resolution>) -> Option<DeliveryMode> {
+    match resolution {
+        .Some(.R1080p) => .Some(.Uri),
+        .Some(.R4k) => .Some(.Uri),
+        _ => .None,
+    }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ub = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        out.push_byte(ub)
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn omni_image_mime(ext: str) -> Option<str> {
+    if ext == ".png" { return .Some("image/png") }
+    if ext == ".jpg" || ext == ".jpeg" { return .Some("image/jpeg") }
+    if ext == ".webp" { return .Some("image/webp") }
+    if ext == ".heic" { return .Some("image/heic") }
+    if ext == ".heif" { return .Some("image/heif") }
+    .None
+}
+
+pub fn omni_video_mime(ext: str) -> Option<str> {
+    if ext == ".mp4" { return .Some("video/mp4") }
+    if ext == ".mov" { return .Some("video/quicktime") }
+    if ext == ".mpeg" { return .Some("video/mpeg") }
+    if ext == ".mpg" { return .Some("video/mpg") }
+    if ext == ".webm" { return .Some("video/webm") }
+    if ext == ".wmv" { return .Some("video/wmv") }
+    if ext == ".3gpp" { return .Some("video/3gpp") }
+    if ext == ".flv" { return .Some("video/x-flv") }
+    .None
+}
+
+pub fn is_video_path(path: str) -> bool {
+    omni_video_mime(gemini_core.file_extension(path)).is_some()
+}
+
+pub fn omni_mime_type_for(path: str) -> str fails { gemini_core.GeminiError } {
+    let ext = gemini_core.file_extension(path)
+    if omni_image_mime(ext) is .Some(m) { return m }
+    if omni_video_mime(ext) is .Some(m) { return m }
+    fail gemini_core.GeminiError {
+        kind: .InvalidInput,
+        message: "Unsupported file type '${ext}' for ${path}.",
+    }
+}
+
+/// Extract the bare file id from a Files API uri or `files/<id>` name.
+pub fn file_id_from_uri(uri: str) -> str {
+    let end = uri.len()
+    while end > 0u64 && uri.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let trimmed = uri[0u64..end]
+    let last_slash: i64 = -1
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    let start = if last_slash < 0 { 0u64 } else { (last_slash + 1).to_u64() }
+    let tail = trimmed[start..trimmed.len()]
+    let colon = tail.find(":") catch { std.NotFound { .. } => return tail.clone() }
+    tail[0u64..colon].clone()
+}

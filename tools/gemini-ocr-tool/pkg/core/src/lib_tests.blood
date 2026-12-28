@@ -1,0 +1,147 @@
+namespace gemini_ocr_tool_core
+
+test "model alias resolution and passthrough" {
+    assert resolve_model("flash")? == "gemini-3.8-flash"
+    assert resolve_model("lite")? == "gemini-3.5-flash-lite"
+    assert resolve_model("flash-lite")? == "gemini-3.5-flash-lite"
+    assert resolve_model("neon")? == "gemini-4-neon"
+    assert resolve_model("flash-2.5")? == "gemini-2.5-flash"
+    assert resolve_model("gemini-3.8-flash")? == "gemini-3.8-flash"
+    assert resolve_model("gemini-custom-preview")? == "gemini-custom-preview"
+}
+
+test "prompt presets and media resolution normalization" {
+    let p_def = resolve_prompt("default", .None)?
+    assert p_def == DEFAULT_PROMPT
+    assert p_def.contains("GitHub-flavored Markdown tables")
+    assert resolve_prompt("plain", .None)?.contains("plain text")
+    assert resolve_prompt("default", .Some("Custom OCR prompt"))? == "Custom OCR prompt"
+
+    assert normalize_media_resolution("")? == ""
+    assert normalize_media_resolution("default")? == ""
+    assert normalize_media_resolution("low")? == "media_resolution_low"
+    assert normalize_media_resolution("medium")? == "media_resolution_medium"
+    assert normalize_media_resolution("high")? == "media_resolution_high"
+    assert normalize_media_resolution("ultra-high")? == "media_resolution_ultra_high"
+
+    assert normalize_thinking_level("low")? == "LOW"
+    assert normalize_thinking_level("HIGH")? == "HIGH"
+    assert normalize_thinking_level("none")? == ""
+}
+
+test "calculate_cost matches Python pricing" {
+    let cost = calculate_cost(1_000_000u64, 1_000_000u64)
+    assert cost > 3.4999 && cost < 3.5001
+    assert calculate_cost(0u64, 0u64) == 0.0
+}
+
+test "ocr_mime_type supports all image formats and pdf" {
+    assert ocr_mime_type("a.png")? == "image/png"
+    assert ocr_mime_type("a.jpg")? == "image/jpeg"
+    assert ocr_mime_type("a.jpeg")? == "image/jpeg"
+    assert ocr_mime_type("a.webp")? == "image/webp"
+    assert ocr_mime_type("a.heic")? == "image/heic"
+    assert ocr_mime_type("a.HEIF")? == "image/heif"
+    assert ocr_mime_type("a.pdf")? == "application/pdf"
+    assert !is_supported_ocr_file("notes.txt")
+    assert is_raster_resizable("scan.png")
+    assert !is_raster_resizable("doc.pdf")
+}
+
+test "natural_sort_key and sort_paths_naturally match Python" {
+    let sorted = sort_paths_naturally(["IMG_10.HEIC", "IMG_2.HEIC", "notes.pdf"])
+    assert sorted.len() == 3u64
+    assert sorted[0u64] == "IMG_2.HEIC"
+    assert sorted[1u64] == "IMG_10.HEIC"
+    assert sorted[2u64] == "notes.pdf"
+
+    let padded = sort_paths_naturally(["dir/010-b.png", "dir/001-a.png", "dir/002-c.png"])
+    assert padded[0u64] == "dir/001-a.png"
+    assert padded[1u64] == "dir/002-c.png"
+    assert padded[2u64] == "dir/010-b.png"
+}
+
+test "glob_match and plan_glob support wildcards and recursive patterns" {
+    assert glob_match("*.png", "page1.png")
+    assert !glob_match("*.png", "sub/page1.png")
+    assert glob_match("**/*.webp", "nested/scan.webp")
+    assert glob_match("**/*.webp", "scan.webp")
+    assert glob_match("00?-*.png", "001-intro.png")
+    assert glob_match("img_[0-9].jpg", "img_4.jpg")
+    assert !glob_match("img_[0-9].jpg", "img_a.jpg")
+
+    let p1 = plan_glob("/tmp/docs/**/*.pdf")
+    assert p1.base_dir == "/tmp/docs"
+    assert p1.rel_pattern == "**/*.pdf"
+    assert p1.recursive
+
+    let p2 = plan_glob("*.png")
+    assert p2.base_dir == "."
+    assert p2.rel_pattern == "*.png"
+    assert !p2.recursive
+}
+
+test "build_ocr_payload builds valid v1alpha JSON with mediaResolution and thinkingLevel" {
+    let payload = build_ocr_payload(OcrRequestSpec {
+        mime_type: "image/png",
+        data_base64: "iVBORw0KGgo=",
+        prompt: DEFAULT_PROMPT,
+        thinking_level: "LOW",
+        media_resolution: "media_resolution_high",
+    })
+    let parsed = std.json.Value.parse(payload)?
+    assert payload.contains("\"mediaResolution\":{\"level\":\"media_resolution_high\"}")
+    assert payload.contains("\"thinkingLevel\":\"LOW\"")
+    assert parsed.is_object()
+
+    let no_extras = build_ocr_payload(OcrRequestSpec {
+        mime_type: "application/pdf",
+        data_base64: "JVBERi0=",
+        prompt: "Extract text",
+        thinking_level: "",
+        media_resolution: "",
+    })
+    assert !no_extras.contains("mediaResolution")
+    assert !no_extras.contains("generationConfig")
+}
+
+test "extract_ocr_result skips thought parts and parses usageMetadata" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"text":"internal chain","thought":true},{"text":"Hello "},{"text":"World!"}]}}],"usageMetadata":{"promptTokenCount":250,"candidatesTokenCount":40,"totalTokenCount":290}}"#
+    let v = std.json.Value.parse(raw)?
+    let res = extract_ocr_result(v, "page1.png")?
+    assert res.text == "Hello World!"
+    assert res.input_tokens == 250u64
+    assert res.output_tokens == 40u64
+    assert res.total_tokens == 290u64
+}
+
+test "assemble_markdown matches Python source comments, dividers, and failures" {
+    let ok_docs = [
+        DocSuccess {
+            file_name: "page1.png",
+            path: "/tmp/page1.png",
+            result: OcrResult { text: "# Heading 1", input_tokens: 10u64, output_tokens: 5u64, total_tokens: 15u64 },
+        },
+        DocSuccess {
+            file_name: "page2.png",
+            path: "/tmp/page2.png",
+            result: OcrResult { text: "Body paragraph.", input_tokens: 12u64, output_tokens: 6u64, total_tokens: 18u64 },
+        },
+    ]
+    let bad_docs = [
+        DocFailure {
+            file_name: "page3.png",
+            path: "/tmp/page3.png",
+            error_msg: "[ERROR: Failed to process page3.png: HTTP 500]",
+        },
+    ]
+    let md = assemble_markdown(ok_docs, bad_docs)
+    assert md.contains("<!-- Source: page1.png -->\n\n# Heading 1\n\n---\n\n<!-- Source: page2.png -->\n\nBody paragraph.")
+    assert md.contains("## Failed Documents\n\n[ERROR: Failed to process page3.png: HTTP 500]")
+}
+
+test "completion_script generates bash zsh and fish" {
+    assert completion_script("bash")?.contains("_gemini_ocr_tool_completions")
+    assert completion_script("zsh")?.contains("#compdef gemini-ocr-tool")
+    assert completion_script("fish")?.contains("complete -c gemini-ocr-tool")
+}

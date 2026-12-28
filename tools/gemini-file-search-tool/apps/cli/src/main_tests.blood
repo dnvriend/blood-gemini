@@ -1,0 +1,208 @@
+/// Offline integration tests for CLI commands using `http.Client.Stub`.
+namespace gemini_file_search_tool_cli
+
+test "cli version help and guide" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let v = dispatch_cli(["--version"])?
+        assert v.stdout == "gemini-file-search-tool, version 1.0.0"
+
+        let h = dispatch_cli(["--help"])?
+        assert h.stdout.contains("create-store")
+        assert h.stdout.contains("upload")
+        assert h.stdout.contains("query")
+
+        let g = dispatch_cli(["guide"])?
+        assert g.stdout.contains("MCP SERVER")
+        assert g.stdout.contains("query_store")
+    }
+}
+
+test "cli stubbed store crud and document list" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/fileSearchStores",
+            200u16,
+            r#"{"name":"fileSearchStores/research-123","displayName":"research-papers"}"#,
+        )
+        let created = dispatch_cli(["create-store", "research-papers", "--api-key", "test-key"])?
+        assert created.stdout.contains("fileSearchStores/research-123")
+
+        http.ClientStubCtrl.on_get(
+            "/v1beta/fileSearchStores",
+            200u16,
+            r#"{"fileSearchStores":[{"name":"fileSearchStores/research-123","displayName":"research-papers"}]}"#,
+        )
+        let listed = dispatch_cli(["store", "list", "--api-key", "test-key"])?
+        assert listed.stdout.contains("research-papers")
+
+        http.ClientStubCtrl.on_get(
+            "/v1beta/fileSearchStores/research-123",
+            200u16,
+            r#"{"name":"fileSearchStores/research-123","displayName":"research-papers","sizeBytes":"2048"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1beta/fileSearchStores/research-123/documents",
+            200u16,
+            r#"{"documents":[{"name":"fileSearchStores/research-123/documents/doc1","displayName":"paper.pdf"}]}"#,
+        )
+        let got = dispatch_cli(["get-store", "research-papers", "--api-key", "test-key"])?
+        assert got.stdout.contains("\"document_count\": 1")
+        assert got.stdout.contains("2.00 KB")
+
+        let docs = dispatch_cli(["docs", "list", "--store", "fileSearchStores/research-123", "--api-key", "test-key"])?
+        assert docs.stdout.contains("paper.pdf")
+    }
+}
+
+test "cli stubbed query with grounding cost and dry-run enhancement" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            200u16,
+            r#"{"candidates":[{"content":{"parts":[{"text":"Auth uses JWT tokens."}]},"groundingMetadata":{"groundingChunks":[{"retrievedContext":{"title":"auth.py","text":"verify_jwt()"}}]}}],"usageMetadata":{"promptTokenCount":150,"candidatesTokenCount":320,"totalTokenCount":470}}"#,
+        )
+        let res = dispatch_cli([
+            "query", "How does auth work?",
+            "--store", "fileSearchStores/code-1",
+            "--query-model", "flash",
+            "--metadata-filter", "author=Alice",
+            "--query-grounding-metadata",
+            "--show-cost",
+            "--api-key", "test-key",
+        ])?
+        assert res.stdout.contains("Auth uses JWT tokens.")
+        assert res.stdout.contains("\"grounding_chunks\"")
+        assert res.stdout.contains("0.00010725")
+
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            200u16,
+            r#"{"candidates":[{"content":{"parts":[{"text":"Detailed JWT authentication flow in codebase"}]}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":20,"totalTokenCount":70}}"#,
+        )
+        let dry_enh = dispatch_cli([
+            "query", "auth stuff",
+            "--store", "fileSearchStores/code-1",
+            "--enhance-mode", "code-rag",
+            "--dry-run-enhancement",
+            "--show-cost",
+            "--api-key", "test-key",
+        ])?
+        assert dry_enh.stdout.contains("Detailed JWT authentication flow in codebase")
+        assert dry_enh.stdout.contains("\"estimated_cost\"")
+    }
+}
+
+test "cli stubbed upload dry-run resumable upload and cache" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-fs-test")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let sample = std.path.join(tmp.path(), "notes.md")
+        std.sys.Fs.write(sample, std.bytes.of_str("# Hello RAG\nThis is a sample note.\n"))?
+
+        let dry = dispatch_cli(["upload", sample.clone(), "--store", "fileSearchStores/stub-store", "--dry-run"])?
+        assert dry.stdout.contains("notes.md")
+        assert dry.stdout.contains("\"size_bytes\"")
+
+        let start_hdrs = http.ClientHeaders.new()
+        start_hdrs.set("x-goog-upload-url", "https://generativelanguage.googleapis.com/upload/v1beta/session-42")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/upload/v1beta/fileSearchStores/stub-store:uploadToFileSearchStore" },
+            reply: .Ok { status: 200u16, headers: start_hdrs, body: [] },
+        })
+        http.ClientStubCtrl.on_post(
+            "/upload/v1beta/session-42",
+            200u16,
+            r#"{"name":"fileSearchStores/stub-store/upload/operations/op-1","done":true,"response":{"documentName":"fileSearchStores/stub-store/documents/doc-42"}}"#,
+        )
+        let up = dispatch_cli([
+            "upload", sample.clone(),
+            "--store", "fileSearchStores/stub-store",
+            "--title", "Sample",
+            "--max-tokens", "300",
+            "--max-overlap", "25",
+            "--rebuild-cache",
+            "--api-key", "test-key",
+        ])?
+        assert up.stdout.contains("\"status\": \"completed\"")
+        assert up.stdout.contains("fileSearchStores/stub-store/documents/doc-42")
+
+        // Second run should hit local mtime+hash cache and skip without HTTP calls.
+        let cached = dispatch_cli([
+            "upload", sample,
+            "--store", "fileSearchStores/stub-store",
+            "--api-key", "test-key",
+        ])?
+        assert cached.stdout.contains("\"status\": \"skipped\"")
+
+        let rep = dispatch_cli(["cache-report", "--store", "fileSearchStores/stub-store", "--all"])?
+        assert rep.stdout.contains("\"completed\": 1")
+
+        let flushed = dispatch_cli(["flush-cache", "--store", "fileSearchStores/stub-store", "--force"])?
+        assert flushed.stdout.contains("Successfully flushed cache")
+    }
+}
+
+test "cli stubbed async upload no-wait and sync-cache" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("gemini-fs-async")?
+        defer { std.r#test.TempDir.close(move tmp) catch { e => std.sys.Stdio.eprintln("cleanup failed: ${e}") } }
+
+        let doc = std.path.join(tmp.path(), "async_note.txt")
+        std.sys.Fs.write(doc, std.bytes.of_str("Async RAG content for sync-cache test."))?
+
+        let start_hdrs = http.ClientHeaders.new()
+        start_hdrs.set("x-goog-upload-url", "https://generativelanguage.googleapis.com/upload/v1beta/session-async")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/upload/v1beta/fileSearchStores/async-store:uploadToFileSearchStore" },
+            reply: .Ok { status: 200u16, headers: start_hdrs, body: [] },
+        })
+        http.ClientStubCtrl.on_post(
+            "/upload/v1beta/session-async",
+            200u16,
+            r#"{"name":"fileSearchStores/async-store/upload/operations/op-99","done":false}"#,
+        )
+        let pending = dispatch_cli([
+            "upload", doc,
+            "--store", "fileSearchStores/async-store",
+            "--no-wait",
+            "--rebuild-cache",
+            "--api-key", "test-key",
+        ])?
+        assert pending.stdout.contains("\"status\": \"pending\"")
+        assert pending.stdout.contains("op-99")
+
+        http.ClientStubCtrl.on_get(
+            "/v1beta/fileSearchStores/async-store/upload/operations/op-99",
+            200u16,
+            r#"{"name":"fileSearchStores/async-store/upload/operations/op-99","done":true,"response":{"documentName":"fileSearchStores/async-store/documents/doc-99"}}"#,
+        )
+        let synced = dispatch_cli(["sync-cache", "--store", "fileSearchStores/async-store", "--api-key", "test-key"])?
+        assert synced.stdout.contains("\"synced\": 1")
+        assert synced.stdout.contains("doc-99")
+
+        let _ = dispatch_cli(["flush-cache", "--store", "fileSearchStores/async-store", "--force"])?
+    }
+}
+
+test "cli stubbed update-store delete-document and delete-store" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_patch(
+            "/v1beta/fileSearchStores/s-del",
+            200u16,
+            r#"{"name":"fileSearchStores/s-del","displayName":"Renamed Store"}"#,
+        )
+        let upd = dispatch_cli(["store", "update", "fileSearchStores/s-del", "--display-name", "Renamed Store", "--api-key", "test-key"])?
+        assert upd.stdout.contains("Renamed Store")
+
+        http.ClientStubCtrl.on_delete("/v1beta/fileSearchStores/s-del/documents/d-1", 200u16, "{}")
+        let del_doc = dispatch_cli(["docs", "delete", "fileSearchStores/s-del/documents/d-1", "--api-key", "test-key"])?
+        assert del_doc.stdout.contains("\"status\": \"deleted\"")
+
+        http.ClientStubCtrl.on_delete("/v1beta/fileSearchStores/s-del", 200u16, "{}")
+        let del_st = dispatch_cli(["delete-store", "fileSearchStores/s-del", "--force", "--api-key", "test-key"])?
+        assert del_st.stdout.contains("\"status\": \"deleted\"")
+    }
+}

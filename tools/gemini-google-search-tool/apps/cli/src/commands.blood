@@ -1,0 +1,343 @@
+/// CLI commands for gemini-google-search-tool: query, completion, guide, and shared search execution.
+namespace gemini_google_search_tool_cli
+
+pub struct CliError {
+    pub message: str
+    pub exit_code: u8 = 1u8
+}
+
+impl std.Show for CliError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+pub struct CmdOutcome {
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub fn has_json_flag(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--json" { return true }
+        if args[i] == "--format" && i + 1u64 < args.len() && args[i + 1u64] == "json" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0i32) {
+        fail CliError {
+            message: "No input available from stdin. Use --stdin flag with piped input: echo 'question' | gemini-google-search-tool query --stdin",
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail CliError { message: "Failed to read stdin" }
+        }
+        if n == 0u64 { break }
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "Stdin is not valid UTF-8" }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail CliError {
+            message: "Empty input received from stdin. Provide non-empty input: echo 'question' | gemini-google-search-tool query --stdin",
+        }
+    }
+    trimmed
+}
+
+priv fn split_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") { return (arg.clone(), .None) }
+    let eq = arg.find("=") catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline_v: Option<str>) -> str fails { CliError } {
+    if inline_v is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "Option '${flag}' requires a value", exit_code: 2u8 }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+pub struct QueryFlags {
+    pub prompt: Option<str> = .None
+    pub use_stdin: bool = false
+    pub add_citations: bool = false
+    pub pro: bool = false
+    pub model: Option<str> = .None
+    pub text_output: bool = false
+    pub verbose: u64 = 0u64
+    pub include_metadata: bool = false
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+    pub show_help: bool = false
+}
+
+priv fn apply_short_bundle(raw: str, mut f: QueryFlags) -> bool {
+    if !raw.starts_with("-") || raw.starts_with("--") || raw.len() <= 1u64 {
+        return false
+    }
+    let j: u64 = 1u64
+    while j < raw.len() {
+        let ch = raw.byte(j)
+        if ch == 115u8 { f.use_stdin = true }
+        else if ch == 116u8 { f.text_output = true }
+        else if ch == 118u8 { f.verbose = f.verbose + 1u64 }
+        else if ch == 104u8 { f.show_help = true }
+        else { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn apply_simple_flag(raw: str, mut f: QueryFlags) -> bool {
+    if raw == "--help" || raw == "-h" { f.show_help = true; return true }
+    if raw == "--stdin" || raw == "-s" { f.use_stdin = true; return true }
+    if raw == "--add-citations" { f.add_citations = true; return true }
+    if raw == "--pro" { f.pro = true; return true }
+    if raw == "--text" || raw == "-t" { f.text_output = true; return true }
+    if raw == "--verbose" || raw == "-v" { f.verbose = f.verbose + 1u64; return true }
+    if raw == "--metadata" || raw == "--include-metadata" { f.include_metadata = true; return true }
+    if raw == "--json" { f.text_output = false; return true }
+    if raw == "--dry-run" { f.dry_run = true; return true }
+    apply_short_bundle(raw, mut f)
+}
+
+priv fn apply_value_flag(args: [str], mut i: u64, raw: str, mut f: QueryFlags) -> bool fails { CliError } {
+    let (flag, iv) = split_eq(raw)
+    if flag == "--format" {
+        let v = take_val(args, mut i, flag, iv)?
+        if v == "json" { f.text_output = false }
+        else if v == "text" || v == "markdown" { f.text_output = true }
+        else { fail CliError { message: "Unsupported --format '${v}' (use json or text)", exit_code: 2u8 } }
+        return true
+    }
+    if flag == "--model" || flag == "-m" {
+        f.model = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    if flag == "--api-key" {
+        f.api_key = .Some(take_val(args, mut i, flag, iv)?)
+        return true
+    }
+    false
+}
+
+priv fn assign_prompt(raw: str, mut f: QueryFlags) fails { CliError } {
+    if f.prompt is .None {
+        f.prompt = .Some(raw.clone())
+    } else {
+        fail CliError { message: "Unexpected extra argument: ${raw}", exit_code: 2u8 }
+    }
+}
+
+pub fn parse_query_flags(args: [str]) -> QueryFlags fails { CliError } {
+    let f = QueryFlags {}
+    let end_opts = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if end_opts {
+            assign_prompt(raw, mut f)?
+        } else if raw == "--" {
+            end_opts = true
+        } else if apply_simple_flag(raw, mut f) {
+            // handled boolean or bundled short flag
+        } else if apply_value_flag(args, mut i, raw, mut f)? {
+            // handled value-taking flag
+        } else if raw.starts_with("-") && raw != "-" {
+            fail CliError { message: "Unknown option: ${raw}", exit_code: 2u8 }
+        } else {
+            assign_prompt(raw, mut f)?
+        }
+        i = i + 1u64
+    }
+    f
+}
+
+pub struct SearchExecRequest {
+    pub prompt: str
+    pub model: str
+    pub add_citations: bool = false
+    pub text_output: bool = false
+    pub include_metadata: bool = false
+    pub verbose: u64 = 0u64
+    pub api_key: Option<str> = .None
+    pub dry_run: bool = false
+}
+
+pub fn execute_search_query(
+    req: SearchExecRequest,
+) -> CmdOutcome needs { http.Client, std.sys.Env } fails { CliError } {
+    let logs: Vec<str> = []
+    if req.verbose >= 1u64 {
+        logs.push("[INFO] Querying with model '${req.model}' and Google Search grounding")
+    }
+    let payload = gemini_google_search_tool_core.build_grounding_payload(req.prompt) catch {
+        e => fail CliError { message: e.message }
+    }
+    if req.verbose >= 2u64 {
+        logs.push("[DEBUG] Prompt length: ${req.prompt.len()} bytes")
+    }
+    if req.dry_run {
+        return CmdOutcome {
+            stdout: gemini_core.dump_json_pretty(payload),
+            stderr: std.text.join(logs, "\n"),
+        }
+    }
+    let key = gemini_client.resolve_api_key(req.api_key, false) catch {
+        e => fail CliError { message: e.message }
+    }
+    if req.verbose >= 3u64 {
+        logs.push("[DEBUG] POST ${gemini_core.BASE_URL_V1BETA}/models/${req.model}:generateContent")
+    }
+    let raw_doc = gemini_client.generate_content(
+        gemini_client.GeminiConfig.default(),
+        key,
+        req.model,
+        payload,
+    ) catch {
+        e => fail CliError { message: "Query failed: ${e.message}" }
+    }
+    let resp = gemini_google_search_tool_core.extract_search_response(raw_doc) catch {
+        e => fail CliError { message: "Query failed: ${e.message}" }
+    }
+    if req.verbose >= 1u64 {
+        logs.push("[INFO] Query completed successfully")
+    }
+    if req.verbose >= 2u64 {
+        logs.push("[DEBUG] Response length: ${resp.response_text.len()} bytes")
+        logs.push("[DEBUG] Citations found: ${resp.citations.len()}")
+        logs.push("[DEBUG] Grounding segments: ${resp.grounding_segments.len()}")
+    }
+    let want_meta = req.include_metadata || req.verbose >= 2u64
+    let out = if req.text_output {
+        gemini_google_search_tool_core.format_response_text(resp, req.add_citations)
+    } else {
+        gemini_google_search_tool_core.format_response_json(
+            resp,
+            gemini_google_search_tool_core.FormatOptions {
+                add_citations: req.add_citations,
+                include_metadata: want_meta,
+            },
+        )
+    }
+    CmdOutcome {
+        stdout: out,
+        stderr: std.text.join(logs, "\n"),
+    }
+}
+
+pub fn cmd_query(args: [str]) -> CmdOutcome needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    let f = parse_query_flags(args)?
+    if f.show_help {
+        return CmdOutcome { stdout: query_help_text() }
+    }
+    let prompt = if f.use_stdin {
+        read_all_stdin()?
+    } else {
+        gemini_google_search_tool_core.validate_prompt_text(f.prompt) catch {
+            e => fail CliError { message: e.message }
+        }
+    }
+    let model = gemini_google_search_tool_core.resolve_model(f.model, f.pro) catch {
+        e => fail CliError { message: e.message }
+    }
+    execute_search_query(SearchExecRequest {
+        prompt: prompt,
+        model: model,
+        add_citations: f.add_citations,
+        text_output: f.text_output,
+        include_metadata: f.include_metadata,
+        verbose: f.verbose,
+        api_key: f.api_key,
+        dry_run: f.dry_run,
+    })?
+}
+
+pub fn cmd_completion(args: [str]) -> CmdOutcome fails { CliError } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        return CmdOutcome { stdout: completion_help_text() }
+    }
+    let script = gemini_google_search_tool_core.shell_completion_script(args[0u64]) catch {
+        e => fail CliError { message: e.message, exit_code: 2u8 }
+    }
+    CmdOutcome { stdout: script }
+}
+
+pub fn root_help_text() -> str {
+    """
+gemini-google-search-tool — Native Blood CLI & MCP server for Gemini Google Search Grounding
+
+Usage:
+  gemini-google-search-tool <command> [options]
+
+Commands:
+  query         Query Gemini with Google Search grounding for real-time web info
+  completion    Generate shell completion script (bash, zsh, fish)
+  guide         Print 1-screen agent cheat sheet
+  mcp           Run native stdio MCP server over a warm HTTP/TLS pool
+
+Environment Variables:
+  GEMINI_API_KEY    Required API key (falls back to GOOGLE_API_KEY, or --api-key)
+
+Examples:
+  gemini-google-search-tool query "Who won euro 2024?"
+  gemini-google-search-tool query "Latest AI news" --add-citations --pro
+  echo "Climate change updates" | gemini-google-search-tool query --stdin --text
+  gemini-google-search-tool guide
+"""
+}
+
+pub fn query_help_text() -> str {
+    """
+Usage: gemini-google-search-tool query [PROMPT] [OPTIONS]
+
+Options:
+  -s, --stdin              Read prompt from stdin (overrides PROMPT argument)
+  --add-citations          Insert inline [N](uri) citations into response_text
+  --pro                    Use gemini-2.5-pro (default: gemini-2.5-flash)
+  -m, --model NAME         Explicit model or alias (flash, pro, gemini-2.5-flash, ...)
+  -t, --text               Output markdown with ## Citations instead of JSON
+  -v, --verbose            Verbosity: -v INFO, -vv DEBUG + grounding_metadata, -vvv TRACE
+  --metadata               Include grounding_metadata in JSON output without debug logs
+  --api-key KEY            Override GEMINI_API_KEY / GOOGLE_API_KEY
+  --json / --format FMT    Force json (default) or text output; structured JSON errors
+  --dry-run                Print Gemini REST request JSON without calling the API
+"""
+}
+
+pub fn completion_help_text() -> str {
+    """
+Usage: gemini-google-search-tool completion <bash|zsh|fish>
+
+Examples:
+  eval "$$(gemini-google-search-tool completion bash)"
+  eval "$$(gemini-google-search-tool completion zsh)"
+  gemini-google-search-tool completion fish > ~/.config/fish/completions/gemini-google-search-tool.fish
+"""
+}
+
+pub fn guide_text() -> str {
+    """
+gemini-google-search-tool — Agent Cheat Sheet
+=============================================
+Auth      : GEMINI_API_KEY (preferred) or GOOGLE_API_KEY env var, or --api-key
+Models    : gemini-2.5-flash (default / flash), gemini-2.5-pro (--pro / pro)
+Output    : JSON to stdout by default ({response_text, citations, grounding_metadata?});
+            pass --text / -t for Markdown + ## Citations; logs always go to stderr.
+Citations : Always included in citations[]; pass --add-citations to inject inline
+            [1](uri) links; pass -vv or --metadata for web_search_queries & supports.
+ExitCodes : 0 = ok, 1 = API/auth/runtime error, 2 = invalid CLI usage/flags
+MCP       : Run 'gemini-google-search-tool mcp' for warm-TLS stdio tools
+            (google_search_query, google_search_models)
+"""
+}

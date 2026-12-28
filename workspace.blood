@@ -3,6 +3,28 @@ Workspace {
     members: [
         "pkg/core",
         "pkg/client",
+        "tools/gemini-decision-tool/pkg/core",
+        "tools/gemini-decision-tool/apps/cli",
+        "tools/gemini-tts-tool/pkg/core",
+        "tools/gemini-tts-tool/apps/cli",
+        "tools/gemini-ocr-tool/pkg/core",
+        "tools/gemini-ocr-tool/apps/cli",
+        "tools/gemini-url-context-tool/pkg/core",
+        "tools/gemini-url-context-tool/apps/cli",
+        "tools/gemini-google-search-tool/pkg/core",
+        "tools/gemini-google-search-tool/apps/cli",
+        "tools/gemini-google-maps-tool/pkg/core",
+        "tools/gemini-google-maps-tool/apps/cli",
+        "tools/gemini-music-tool/pkg/core",
+        "tools/gemini-music-tool/apps/cli",
+        "tools/gemini-transcribe-tool/pkg/core",
+        "tools/gemini-transcribe-tool/apps/cli",
+        "tools/gemini-omni-tool/pkg/core",
+        "tools/gemini-omni-tool/apps/cli",
+        "tools/gemini-nano-banana-tool/pkg/core",
+        "tools/gemini-nano-banana-tool/apps/cli",
+        "tools/gemini-file-search-tool/pkg/core",
+        "tools/gemini-file-search-tool/apps/cli",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
