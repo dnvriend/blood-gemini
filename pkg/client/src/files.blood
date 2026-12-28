@@ -78,12 +78,10 @@ pub fn upload_bytes(
     mime_type: str,
     move raw: Vec<u8>,
 ) -> UploadedFile needs { http.Client } fails { gemini_core.GeminiError } {
-    let len_str = std.text.show(raw.len())
     let upload_url = start_resumable_upload(config, api_key, display_name, mime_type, raw.len())?
     let req = try {
         http.ClientRequest.post(upload_url)
             .with_header("x-goog-api-key", api_key)?
-            .with_header("Content-Length", len_str)?
             .with_header("X-Goog-Upload-Offset", "0")?
             .with_header("X-Goog-Upload-Command", "upload, finalize")?
             .with_bytes_body(move raw)
